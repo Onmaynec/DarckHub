@@ -31,6 +31,44 @@ CREATE TABLE IF NOT EXISTS git_tokens (
     created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS git_token_repo ON git_tokens(repo_id,user_id);
+CREATE TABLE IF NOT EXISTS repo_members (
+    repo_id INTEGER NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK(role IN ('reader','contributor')),
+    created_at INTEGER NOT NULL, PRIMARY KEY(repo_id,user_id)
+);
+CREATE INDEX IF NOT EXISTS repo_member_user ON repo_members(user_id,repo_id);
+CREATE TABLE IF NOT EXISTS forks (
+    repo_id INTEGER PRIMARY KEY REFERENCES repositories(id) ON DELETE CASCADE,
+    parent_repo_id INTEGER NOT NULL REFERENCES repositories(id)
+);
+CREATE INDEX IF NOT EXISTS forks_parent ON forks(parent_repo_id);
+CREATE TABLE IF NOT EXISTS issues (
+    id INTEGER PRIMARY KEY, repo_id INTEGER NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+    author_id INTEGER NOT NULL REFERENCES users(id), title TEXT NOT NULL, body TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'open' CHECK(state IN ('open','closed')),
+    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS issues_repo ON issues(repo_id,state,id);
+CREATE TABLE IF NOT EXISTS issue_comments (
+    id INTEGER PRIMARY KEY, issue_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+    author_id INTEGER NOT NULL REFERENCES users(id), body TEXT NOT NULL, created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS issue_comments_parent ON issue_comments(issue_id,id);
+CREATE TABLE IF NOT EXISTS merge_requests (
+    id INTEGER PRIMARY KEY, repo_id INTEGER NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+    author_id INTEGER NOT NULL REFERENCES users(id), source_repo_id INTEGER NOT NULL REFERENCES repositories(id),
+    source_ref TEXT NOT NULL, target_ref TEXT NOT NULL, source_oid TEXT NOT NULL, target_oid TEXT NOT NULL,
+    title TEXT NOT NULL, body TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'open' CHECK(state IN ('open','closed','merged')),
+    merged_oid TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS merge_requests_repo ON merge_requests(repo_id,state,id);
+CREATE TABLE IF NOT EXISTS merge_comments (
+    id INTEGER PRIMARY KEY, request_id INTEGER NOT NULL REFERENCES merge_requests(id) ON DELETE CASCADE,
+    author_id INTEGER NOT NULL REFERENCES users(id), body TEXT NOT NULL, created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS merge_comments_parent ON merge_comments(request_id,id);
 CREATE TABLE IF NOT EXISTS stars (
     user_id INTEGER NOT NULL REFERENCES users(id),
     repo_id INTEGER NOT NULL REFERENCES repositories(id), PRIMARY KEY(user_id,repo_id)

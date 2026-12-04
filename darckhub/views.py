@@ -5,6 +5,7 @@ from html import escape
 from urllib.parse import urlencode, quote
 
 from . import __version__
+from .access import can_write_ref
 
 
 def e(value):
@@ -65,7 +66,7 @@ def layout(ctx, title, body, active=""):
         account = '<a class="button quiet" href="/login">Войти</a><a class="button primary" href="/register">Регистрация</a>'
     return f'''<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark"><meta name="description" content="DarckHub — независимая платформа разработки"><title>{e(title)} — DarckHub</title><link rel="icon" href="/static/favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="/static/style.css"></head><body>
 <a class="skip" href="#content">Перейти к содержимому</a><header class="topbar"><a class="brand" href="/" aria-label="DarckHub, главная"><img src="/static/logo.webp" alt="DarckHub"></a><nav aria-label="Основная навигация">{nav}</nav><form class="global-search" method="get" action="/">{icon('search')}<input name="q" type="search" maxlength="120" aria-label="Поиск репозиториев" placeholder="Поиск репозиториев…"></form><div class="account">{account}</div></header>
-<div class="statusbar"><span><i class="status-dot"></i>Локальный режим</span><span class="status-detail">Code hosting / Research / Community</span><span class="version">DarckHub v{__version__} · Git Core</span></div>
+<div class="statusbar"><span><i class="status-dot"></i>Локальный режим</span><span class="status-detail">Code hosting / Research / Community</span><span class="version">DarckHub v{__version__} · Collaboration</span></div>
 <main id="content" class="content">{body}</main><footer><a class="footer-brand" href="/"><img alt="" src="/static/favicon.svg">DarckHub</a><span>Независимая платформа разработки</span><div class="footer-links"><a href="/docs">Документация</a><a href="/privacy">Приватность</a><a href="/guidelines">Правила</a><a href="/status">Статус</a></div></footer></body></html>'''
 
 
@@ -111,7 +112,7 @@ def explore(ctx, repos, stats, languages, q="", sort="updated", lang="", mine=Fa
     path = "/mine" if mine else "/"
     pagination = f'<div class="pagination"><span class="muted">{total} результатов · страница {page}</span><div>{f"<a class=\"button quiet\" href=\"{url(path,q=q,lang=lang,sort=sort,page=page-1)}\">Назад</a>" if page>1 else ""}{f"<a class=\"button quiet\" href=\"{url(path,q=q,lang=lang,sort=sort,page=page+1)}\">Далее</a>" if page*20<total else ""}</div></div>'
     listing = "".join(repo_card(repo) for repo in repos) or '<div class="empty">'+icon('repo')+'<h3>Нет репозиториев</h3><p>Создайте первый проект или измените фильтры.</p><a class="button primary" href="/new">Новый репозиторий</a></div>'
-    center = f'''<section class="panel catalog"><div class="eyebrow">DARCKHUB / EXPLORE</div><div class="heading-row"><div><h1>{'Мои репозитории' if mine else 'Обзор репозиториев'}</h1><p class="muted">Независимые проекты и технические исследования.</p></div><a class="button primary" href="/new">{icon('plus')} Новый</a></div><form class="filters" action="{path}" method="get"><label class="filter-search">Поиск<input type="search" name="q" value="{e(q)}" placeholder="Имя, автор, описание" maxlength="120"></label><label>Язык<select name="lang">{options}</select></label><label>Сортировка<select name="sort"><option value="updated"{selected('updated',sort)}>По обновлению</option><option value="stars"{selected('stars',sort)}>По звёздам</option><option value="name"{selected('name',sort)}>По имени</option></select></label><button type="submit">Применить</button></form>{listing}{pagination}</section>'''
+    center = f'''<section class="panel catalog"><div class="eyebrow">DARCKHUB / EXPLORE</div><div class="heading-row"><div><h1>{'Мои и доступные репозитории' if mine else 'Обзор репозиториев'}</h1><p class="muted">Независимые проекты и технические исследования.</p></div><a class="button primary" href="/new">{icon('plus')} Новый</a></div><form class="filters" action="{path}" method="get"><label class="filter-search">Поиск<input type="search" name="q" value="{e(q)}" placeholder="Имя, автор, описание" maxlength="120"></label><label>Язык<select name="lang">{options}</select></label><label>Сортировка<select name="sort"><option value="updated"{selected('updated',sort)}>По обновлению</option><option value="stars"{selected('stars',sort)}>По звёздам</option><option value="name"{selected('name',sort)}>По имени</option></select></label><button type="submit">Применить</button></form>{listing}{pagination}</section>'''
     right = panel("Состояние платформы", '<div class="stat-grid">'+"".join(f'<div><strong>{count}</strong><span>{label}</span></div>' for count,label in [(stats['repos'],'Публичных репо'),(stats['users'],'Аккаунтов'),(stats['stars'],'Звёзд')])+'</div><p class="muted"><i class="status-dot"></i>Локальная версия · реальные данные</p>')
     right += panel("Исследования", '<span class="tag">В разработке</span><p class="muted">Отдельный раздел публикаций появится в следующих версиях.</p><a href="/research">Подробнее →</a>')
     right += panel("О проекте", '<p>DarckHub — собственное хранилище кода, не связанное с аккаунтами других платформ.</p><a href="/docs">Документация →</a>')
@@ -153,10 +154,10 @@ def git_secret(ctx, repo, secret):
     return layout(ctx,'Токен Git',f'<div class="auth-wrap wide"><section class="panel auth"><div class="eyebrow">DARCKHUB / GIT ACCESS</div><h1>Токен создан</h1><div class="alert warning">Сохраните его сейчас. Этот токен не показывается повторно. Используйте его вместо пароля Git, не добавляйте в URL или файлы проекта.</div><pre class="recovery-code">{e(secret)}</pre><a class="button primary" href="{url(path,tab="access")}">К Git-доступу</a></section></div>','repos')
 
 
-def repository(ctx, repo, files, filename, content, history, starred=False, tab="code", error="", *, refs, ref, compare=None, tokens=()):
+def repository(ctx, repo, files, filename, content, history, starred=False, tab="code", error="", *, refs, ref, compare=None, tokens=(), role=None, collab_html="", fork_parent=None):
     path = repo_url(repo)
-    owner = ctx.user and ctx.user['id'] == repo['owner_id']
-    writable = owner and ref.startswith('refs/heads/')
+    owner = role=='owner'
+    writable = can_write_ref(role,ref) and ref.startswith('refs/heads/')
     visibility = 'Приватный' if repo['visibility'] == 'private' else 'Публичный'
     actions = ''
     if ctx.user:
@@ -169,11 +170,13 @@ def repository(ctx, repo, files, filename, content, history, starred=False, tab=
     tree = "".join(f'<a class="file-link {"selected" if f==filename else ""}" href="{url(path,file=f,ref=ref)}">{icon("file")}<span>{e(f)}</span></a>' for f,_ in files)
     selector=f'<form class="stack ref-selector" action="{path}" method="get"><label>Ветка / тег<select name="ref">{ref_options(refs,ref)}</select></label><button type="submit">Открыть</button></form>'
     left = panel("Файлы репозитория", selector+f'<div class="file-tree">{tree}</div>')
-    if tab == 'commits':
+    if tab in ("issues","merge","members"):
+        body=f'<div class="git-section">{collab_html}</div>'
+    elif tab == 'commits':
         body = '<h2>История коммитов</h2>'+"".join(f'<div class="commit-row"><code>{e(h[0])}</code><span>{e(h[3])}</span><span class="muted">{e(h[1])} · {date(h[2])}</span></div>' for h in history)
     elif tab=='refs':
         items=''.join(f'<div class="ref-row"><a href="{url(path,ref=r)}">{icon("branch")} {e(ref_label(r))}</a>{"<span class=tag>default</span>" if r=="refs/heads/main" else ""}</div>' for r in refs)
-        create=f'<form class="stack git-form" method="post" action="{path}/ref">{csrf(ctx)}<label>Тип<select name="kind"><option value="branch">Ветка</option><option value="tag">Тег</option></select></label>{form_input("Имя", "name", attrs="required maxlength=120")}<label>Источник<select name="source">{ref_options(refs,ref)}</select></label><button type="submit" class="primary">Создать</button></form>' if owner else ''
+        create=f'<form class="stack git-form" method="post" action="{path}/ref">{csrf(ctx)}<label>Тип<select name="kind"><option value="branch">Ветка</option>{"<option value=tag>Тег</option>" if owner else ""}</select></label>{form_input("Имя", "name", attrs="required maxlength=120")}<label>Источник<select name="source">{ref_options(refs,ref)}</select></label><button type="submit" class="primary">Создать</button></form>' if role in ('owner','contributor') else ''
         body=f'<div class="git-section"><h2>Ветки и теги</h2>{items}{create}</div>'
     elif tab=='compare':
         base,target,stat,patch,truncated=compare
@@ -185,8 +188,8 @@ def repository(ctx, repo, files, filename, content, history, starred=False, tab=
     elif tab=='access':
         clone_url=ctx.origin+'/git/'+repo['username']+'/'+repo['name']+'.git'
         rows=''.join(f'<div class="ref-row"><div><strong>{e(t["label"])}</strong><p class="muted">{e(t["scope"])} · до {date(t["expires_at"])}</p></div><form action="{path}/revoke-token" method="post">{csrf(ctx)}<input type="hidden" name="token_id" value="{t["id"]}"><button type="submit" class="danger">Отозвать</button></form></div>' for t in tokens)
-        token_form=f'<h2>Токены репозитория</h2>{rows or "<p class=muted>Активных токенов нет.</p>"}<form class="stack git-form" method="post" action="{path}/git-token">{csrf(ctx)}{form_input("Имя токена","label",attrs="required maxlength=60")}<label>Права<select name="scope"><option value="read">Только чтение</option><option value="write">Чтение и запись</option></select></label><button type="submit" class="primary">Создать токен · 30 дней</button></form>' if owner else ''
-        body=f'<div class="git-section"><h2>Git Smart HTTP</h2><p class="muted">Локальная версия. Для публичного проекта clone и pull доступны без входа; приватное чтение и push требуют токен владельца.</p><pre class="clone-command">git clone {e(clone_url)}</pre><p>При запросе Git укажите псевдоним владельца и токен вместо пароля. Не сохраняйте токен в URL.</p><p class="muted">Force push и удаление refs запрещены. Лимит запроса 8 МиБ.</p>{token_form}</div>'
+        token_form=f'<h2>Токены репозитория</h2>{rows or "<p class=muted>Активных токенов нет.</p>"}<form class="stack git-form" method="post" action="{path}/git-token">{csrf(ctx)}{form_input("Имя токена","label",attrs="required maxlength=60")}<label>Права<select name="scope"><option value="read">Только чтение</option>{"<option value=write>Чтение и запись</option>" if role in ("owner","contributor") else ""}</select></label><button type="submit" class="primary">Создать токен · 30 дней</button></form>' if role else ''
+        body=f'<div class="git-section"><h2>Git Smart HTTP</h2><p class="muted">Локальная версия. Для публичного проекта clone и pull доступны без входа; приватное чтение и push требуют токен с соответствующими правами.</p><pre class="clone-command">git clone {e(clone_url)}</pre><p>При запросе Git укажите свой псевдоним и токен вместо пароля. Не сохраняйте токен в URL.</p><p class="muted">Force push и удаление refs запрещены. Лимит запроса 8 МиБ.</p>{token_form}</div>'
     else:
         lines = content.splitlines() if content is not None else []
         code_rows = "".join(f'<div class="code-line"><span class="line-number">{i}</span><span class="code-content">{highlight(line,filename)}</span></div>' for i,line in enumerate(lines[:2000],1))
@@ -195,11 +198,15 @@ def repository(ctx, repo, files, filename, content, history, starred=False, tab=
         edit = f'<a class="button quiet" href="{url(path+"/edit",file=filename,ref=ref)}">Редактировать</a>' if writable and filename and not error else ''
         body = f'<div class="filebar"><span>{icon("file")} {e(filename or "Файл")}</span>{edit}</div>{error_box(error)}<div class="code-view" tabindex="0" aria-label="Содержимое файла">{code_rows or "<p class=muted>Файл пуст.</p>"}</div>'
     right = panel("О репозитории", f'<p>{e(repo["description"] or "Без описания")}</p><span class="tag">{e(repo["language"])}</span><div class="info-list"><span>{icon("user")} <a href="/u/{e(repo["username"])}">{e(repo["username"])}</a></span><span>{icon("clock")} {date(repo["updated_at"])}</span><span>{icon("file")} {len(files)} файлов</span><span>{icon("branch")} {sum(r.startswith("refs/heads/") for r in refs)} веток · {sum(r.startswith("refs/tags/") for r in refs)} тегов</span></div>')
+    if fork_parent:
+        right += panel("Источник форка",f'<a href="{repo_url(fork_parent)}">{e(fork_parent["username"])}/{e(fork_parent["name"])}</a>')
+    if ctx.user and repo['visibility']=='public' and not repo['hidden']:
+        right += panel("Форк",f'<form class="stack" method="post" action="{path}/fork">{csrf(ctx)}{form_input("Имя форка","name",value=repo["name"],attrs="required maxlength=64")}<button type="submit">{icon("branch")} Создать форк</button></form>')
     right += panel("Активность", "".join(f'<div class="activity"><code>{e(h[0])}</code><span>{e(h[3])}</span><small>{date(h[2])}</small></div>' for h in history[:4]))
     if ctx.user and repo['visibility']=='public' and not owner:
         right += panel("Обратная связь", f'<form class="stack" method="post" action="{path}/report">{csrf(ctx)}<label>Причина жалобы<textarea name="reason" required maxlength="500" rows="3"></textarea></label><button type="submit">Сообщить о проблеме</button></form>')
-    tabs=''.join(f'<a class="{"selected" if tab==key else ""}" href="{url(path,tab=key,ref=ref)}">{e(label)}</a>' for key,label in [('code','Код'),('commits','Коммиты'),('refs','Ветки и теги'),('compare','Сравнение'),('access','Git-доступ')])
-    header = f'<section class="repo-heading"><div class="heading-row"><div><div class="eyebrow">DARCKHUB / REPOSITORY</div><h1>{icon("branch")} <a class="muted" href="/u/{e(repo["username"])}">{e(repo["username"])}</a> / {e(repo["name"])} <span class="tag">{visibility}</span></h1><p class="muted">{e(repo["description"])}</p>{"<span class=warning-text>Скрыт из общего каталога</span>" if repo["hidden"] else ""}</div><div class="actions">{actions}</div></div><nav class="repo-tabs">{tabs}<span>Issues · позже</span><span>Merge Requests · позже</span></nav></section>'
+    tabs=''.join(f'<a class="{"selected" if tab==key else ""}" href="{url(path,tab=key,ref=ref)}">{e(label)}</a>' for key,label in [('code','Код'),('commits','Коммиты'),('refs','Ветки и теги'),('compare','Сравнение'),('issues','Issues'),('merge','Merge Requests'),('members','Участники'),('access','Git-доступ')])
+    header = f'<section class="repo-heading"><div class="heading-row"><div><div class="eyebrow">DARCKHUB / REPOSITORY</div><h1>{icon("branch")} <a class="muted" href="/u/{e(repo["username"])}">{e(repo["username"])}</a> / {e(repo["name"])} <span class="tag">{visibility}</span></h1><p class="muted">{e(repo["description"])}</p>{"<span class=warning-text>Скрыт из общего каталога</span>" if repo["hidden"] else ""}</div><div class="actions">{actions}</div></div><nav class="repo-tabs">{tabs}</nav></section>'
     return layout(ctx, repo['name'], header+f'<div class="workspace repo-grid"><aside>{left}</aside><section class="panel code-panel">{body}</section><aside>{right}</aside></div>', 'repos')
 
 

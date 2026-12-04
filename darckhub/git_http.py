@@ -12,6 +12,7 @@ import os
 
 from .gitstore import MAX_REPO_BYTES, git_env, GitError, safe_ref
 from .security import TOKEN, digest, consume_attempt
+from .access import role_for, can_view, can_write_ref, can_issue_token
 
 MAX_REQUEST = 8 * 1024 * 1024
 PATH = re.compile(r'/git/([a-z0-9][a-z0-9_-]{2,31})/([a-z0-9][a-z0-9_.-]{0,62})\.git/(info/refs|git-upload-pack|git-receive-pack)\Z')
@@ -75,7 +76,7 @@ def request_body(env):
     return data
 
 
-def check_receive_commands(body):
+def check_receive_commands(body, role="owner"):
     """Проверяем только pkt-line команд до pack: запрет удаления, перезаписи тегов и чужих namespace."""
     offset=0
     count=0
@@ -102,6 +103,8 @@ def check_receive_commands(body):
             raise ValueError('Invalid Git object identifier.')
         if not any(ref.startswith(p) and safe_ref(ref[len(p):]) for p in ('refs/heads/','refs/tags/')):
             raise PermissionError('Only branches and tags may be pushed.')
+        if not can_write_ref(role,ref):
+            raise PermissionError('Role cannot modify this branch or tag.')
         if new=='0'*40 or (ref.startswith('refs/tags/') and old!='0'*40):
             raise PermissionError('Ref deletion and tag replacement are disabled.')
         count+=1
@@ -110,7 +113,7 @@ def check_receive_commands(body):
     raise ValueError('Missing Git flush packet.')
 
 
-def cgi(git, repo, env, endpoint, service, body, writing):
+def cgi(git, repo, env, endpoint, service, body, writing, username=None):
     # Не передаём произвольные CGI-заголовки, Cookie, Authorization или пользовательский путь.
     cgi_env = git_env()
     cgi_env.update(GIT_PROJECT_ROOT=str(git.root), GIT_HTTP_EXPORT_ALL='1',
@@ -120,7 +123,7 @@ def cgi(git, repo, env, endpoint, service, body, writing):
                    CONTENT_TYPE=env.get('CONTENT_TYPE','') if body else '',
                    CONTENT_LENGTH=str(len(body)), REMOTE_ADDR='127.0.0.1')
     if writing:
-        cgi_env['REMOTE_USER']=repo['username']
+        cgi_env['REMOTE_USER']=username
     if env.get('HTTP_GIT_PROTOCOL') in ('version=1','version=2'):
         cgi_env['HTTP_GIT_PROTOCOL']=env['HTTP_GIT_PROTOCOL']
     args=['git','-c','core.hooksPath='+os.devnull,'-c','http.getanyfile=false',
@@ -180,11 +183,15 @@ def handle(git, db, env, path):
     writing=service=='git-receive-pack'
     repo=db.execute('SELECT r.*,u.username FROM repositories r JOIN users u ON u.id=r.owner_id WHERE u.username=? AND r.name=?',(username,name)).fetchone()
     auth=credentials(env)
-    grant=None
-    if auth and repo and auth[0]==username:
-        grant=db.execute('SELECT scope FROM git_tokens WHERE token_hash=? AND repo_id=? AND user_id=? AND expires_at>?',
-                         (auth[1],repo['id'],repo['owner_id'],int(time.time()))).fetchone()
-    if not repo or (env.get('HTTP_AUTHORIZATION') and not grant) or ((repo['visibility']!='public' or repo['hidden'] or writing) and not grant):
+    grant=None; role=None
+    if auth and repo:
+        grant=db.execute('SELECT t.scope,t.user_id FROM git_tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=? AND t.repo_id=? AND u.username=? AND t.expires_at>?',
+                         (auth[1],repo['id'],auth[0],int(time.time()))).fetchone()
+        if grant:
+            role=role_for(db,repo,grant['user_id'])
+            if not can_issue_token(role,grant['scope']):
+                grant=None; role=None
+    if not repo or (env.get('HTTP_AUTHORIZATION') and not grant) or not can_view(repo,role) or (writing and not grant):
         if not consume_attempt(db,'git-auth-global',120,600):
             return response('429 Too Many Requests','Too many authentication attempts.\n')
         return denied()
@@ -207,12 +214,12 @@ def handle(git, db, env, path):
         return response('400 Bad Request',str(exc))
     if writing and method=='POST':
         try:
-            check_receive_commands(body)
+            check_receive_commands(body,role)
         except PermissionError as exc:
             return response('403 Forbidden',str(exc))
         except ValueError as exc:
             return response('400 Bad Request',str(exc))
-    result=cgi(git,repo,env,endpoint,service,body,writing)
+    result=cgi(git,repo,env,endpoint,service,body,writing,auth[0] if auth else None)
     if writing and method=='POST' and result.status=='200 OK':
         db.execute('UPDATE repositories SET updated_at=? WHERE id=?',(int(time.time()),repo['id']))
     return result

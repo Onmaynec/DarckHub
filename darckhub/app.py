@@ -10,7 +10,8 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlencode
 
 from . import views as v
-from . import git_http
+from . import git_http, collaboration as c, collab_views as cv
+from .access import role_for, can_view, can_write_ref, can_issue_token
 from .gitstore import GitStore, GitError
 from .security import (TOKEN, USERNAME, REPONAME, SESSION_SECONDS, digest, token,
                        password_hash, verify_password, valid_password, issue_session, consume_attempt)
@@ -134,8 +135,8 @@ class Application:
                     if method == 'POST' and (not ctx.csrf or not TOKEN.fullmatch(first(form,'csrf')) or not hmac.compare_digest(ctx.csrf, first(form,'csrf'))):
                         raise HTTPError("403 Forbidden", "Сессия формы устарела. Откройте страницу заново.")
                     response = self.route(ctx, db, method, path, query, form)
-        except HTTPError as exc:
-            response = Response(v.information(ctx, exc.status.split(' ',1)[0], f'<p>{v.e(exc.message)}</p><a href="/">Вернуться на главную</a>'), exc.status)
+        except (HTTPError, c.CollaborationError) as exc:
+            response = Response(v.information(ctx, exc.status.split(' ',1)[0], f'<p>{v.e(getattr(exc,"message",str(exc)))}</p><a href="/">Вернуться на главную</a>'), exc.status)
         except (GitError, sqlite3.Error, OSError):
             response = Response(v.information(ctx,"Ошибка", "<p>Операция не выполнена. Проверьте доступность локального хранилища и Git.</p>"), "500 Internal Server Error")
         if isinstance(response, str):
@@ -159,7 +160,7 @@ class Application:
 
     def repo(self, ctx, db, username, name):
         repo = db.execute(REPO_SELECT+" WHERE u.username=? AND r.name=?", (username,name)).fetchone()
-        if not repo or ((repo['visibility']=='private' or repo['hidden']) and (not ctx.user or ctx.user['id']!=repo['owner_id'])):
+        if not repo or not can_view(repo,role_for(db,repo,ctx.user['id'] if ctx.user else None)):
             raise HTTPError("404 Not Found", "Репозиторий не найден")
         return repo
 
@@ -211,8 +212,8 @@ class Application:
             page=max(1,min(1000,int(first(query,'page','1'))))
         except ValueError:
             page=1
-        scope = 'r.owner_id=?' if mine else "r.visibility='public' AND r.hidden=0"
-        scope_params = [ctx.user['id']] if mine else []
+        scope = '(r.owner_id=? OR (r.hidden=0 AND EXISTS (SELECT 1 FROM repo_members m WHERE m.repo_id=r.id AND m.user_id=?)))' if mine else "r.visibility='public' AND r.hidden=0"
+        scope_params = [ctx.user['id']]*2 if mine else []
         where=scope+" AND (instr(lower(r.name),lower(?))>0 OR instr(lower(u.username),lower(?))>0 OR instr(lower(r.description),lower(?))>0)"
         params=scope_params+[q,q,q]
         if language:
@@ -253,13 +254,19 @@ class Application:
         repo=self.repo(ctx,db,parts[2],parts[3])
         path=v.repo_url(repo)
         action=parts[4] if len(parts)==5 else ''
-        owner=ctx.user and ctx.user['id']==repo['owner_id']
+        role=role_for(db,repo,ctx.user['id'] if ctx.user else None)
+        owner=role=='owner'
         sid=repo['storage_id']
         ref=first(form,'ref','refs/heads/main') if method=='POST' else first(query,'ref','refs/heads/main')
+        if action in c.ACTIONS and method=='POST':
+            result=c.operate(db,self.git,repo,ctx.user,role,action,form)
+            return Response.redirect(result['fork_path'] if 'fork_path' in result else path+'?'+urlencode(result))
         if action in ('ref','git-token','revoke-token') and method=='POST':
-            if not owner:
-                raise HTTPError('403 Forbidden','Требуются права владельца')
+            if not role:
+                raise HTTPError('403 Forbidden','Нет доступа к Git')
             if action=='ref':
+                if not owner and not (first(form,'kind')=='branch' and can_write_ref(role,'refs/heads/'+first(form,'name'))):
+                    raise HTTPError('403 Forbidden','Недостаточно прав для создания ref')
                 try:
                     if len(self.git.refs(sid))>=200:
                         raise GitError('Достигнут лимит refs для веб-интерфейса')
@@ -275,17 +282,21 @@ class Application:
             now=int(time.time())
             if not 1<=len(label)<=60 or scope not in ('read','write'):
                 raise HTTPError('400 Bad Request','Проверьте имя и права токена')
-            if db.execute('SELECT count(*) FROM git_tokens WHERE repo_id=? AND expires_at>?',(repo['id'],now)).fetchone()[0]>=10:
-                raise HTTPError('409 Conflict','Лимит: 10 активных токенов на репозиторий')
+            if not can_issue_token(role,scope):
+                raise HTTPError('403 Forbidden','Недостаточно прав для токена')
+            if db.execute('SELECT count(*) FROM git_tokens WHERE repo_id=? AND user_id=? AND expires_at>?',(repo['id'],ctx.user['id'],now)).fetchone()[0]>=10:
+                raise HTTPError('409 Conflict','Лимит: 10 активных токенов на пользователя и репозиторий')
             secret=git_http.PREFIX+token()
             db.execute('INSERT INTO git_tokens(token_hash,repo_id,user_id,label,scope,created_at,expires_at) VALUES (?,?,?,?,?,?,?)',
                        (digest(secret),repo['id'],ctx.user['id'],label,scope,now,now+git_http.TTL))
             return v.git_secret(ctx,repo,secret)
         if action=='edit':
-            if not owner:
-                raise HTTPError("403 Forbidden","Изменять файлы может только владелец")
+            if role not in ("owner","contributor"):
+                raise HTTPError("403 Forbidden","Недостаточно прав для редактирования")
             if not ref.startswith('refs/heads/') or ref not in self.git.refs(sid):
                 raise HTTPError('404 Not Found','Ветка не найдена или недоступна для записи')
+            if not can_write_ref(role,ref):
+                raise HTTPError('403 Forbidden','Ветка защищена от изменений участниками')
             if method=='GET':
                 filename=first(query,'file')
                 head=self.git.head(sid,ref)
@@ -330,7 +341,7 @@ class Application:
         files=self.git.files_at(sid,head)
         filename=first(query,'file','README.md' if any(f=='README.md' for f,_ in files) else (files[0][0] if files else ''))
         tab=first(query,'tab','code')
-        if tab not in ('code','commits','refs','compare','access'):
+        if tab not in ('code','commits','refs','compare','access','issues','merge','members'):
             tab='code'
         error=''; content=None; compare=None; tokens=[]
         if tab=='code' and filename:
@@ -347,10 +358,12 @@ class Application:
             except GitError as exc:
                 error=str(exc)
                 compare=(base,target,'','',False)
-        if tab=='access' and owner:
+        if tab=='access' and role:
             tokens=db.execute('SELECT id,label,scope,expires_at FROM git_tokens WHERE repo_id=? AND user_id=? AND expires_at>? ORDER BY id DESC',(repo['id'],ctx.user['id'],int(time.time()))).fetchall()
         starred=bool(ctx.user and db.execute('SELECT 1 FROM stars WHERE user_id=? AND repo_id=?',(ctx.user['id'],repo['id'])).fetchone())
-        return v.repository(ctx,repo,files,filename,content,self.git.history(sid,ref),starred,tab,error,refs=refs,ref=ref,compare=compare,tokens=tokens)
+        collab_html=cv.render(ctx,db,self.git,repo,role,tab,query,refs) if tab in ('issues','merge','members') else ''
+        fork_parent=db.execute("SELECT r.name,u.username FROM forks f JOIN repositories r ON r.id=f.parent_repo_id JOIN users u ON u.id=r.owner_id WHERE f.repo_id=? AND r.visibility='public' AND r.hidden=0",(repo['id'],)).fetchone()
+        return v.repository(ctx,repo,files,filename,content,self.git.history(sid,ref),starred,tab,error,refs=refs,ref=ref,compare=compare,tokens=tokens,role=role,collab_html=collab_html,fork_parent=fork_parent)
 
     def route(self,ctx,db,method,path,query,form):
         if path in ('/login','/register','/recover'):
@@ -414,11 +427,11 @@ class Application:
         if method=='GET':
             pages={
                 '/research':('Исследования','<span class="tag">Планируется · v0.5.0</span><p>Раздел научных и технических публикаций. Сейчас материалы можно размещать в собственном репозитории.</p><a href="/new">Создать репозиторий →</a>','research'),
-                '/community':('Сообщество','<span class="tag">Планируется · v0.4.0</span><p>Обсуждения, команды и совместная работа будут добавлены после развития Git-ядра.</p><a href="/">Обзор репозиториев →</a>','community'),
-                '/docs':('Документация','<h2>Начало работы</h2><ol><li>Создайте аккаунт и сохраните резервный код.</li><li>Создайте публичный либо приватный репозиторий.</li><li>Через редактор добавляйте текстовые файлы и коммиты.</li></ol><h2>Git Core v0.2.0</h2><p>Ветки, теги и сравнение доступны в репозитории. Clone, push и pull выполняются через локальный Smart HTTP; приватное чтение и запись требуют токен с нужными правами. Публичный доступ и совместная разработка ещё не реализованы.</p>',''),
+                '/community':('Сообщество','<span class="tag">Планируется · v0.4.0</span><p>Задачи, запросы слияния и участники доступны внутри репозитория. Общие обсуждения и организации планируются.</p><a href="/">Обзор репозиториев →</a>','community'),
+                '/docs':('Документация','<h2>Начало работы</h2><ol><li>Создайте аккаунт и сохраните резервный код.</li><li>Создайте публичный либо приватный репозиторий.</li><li>Через редактор добавляйте текстовые файлы и коммиты.</li></ol><h2>Collaboration v0.3.0</h2><p>Ветки, теги и сравнение доступны в репозитории. Clone, push и pull выполняются через локальный Smart HTTP; приватное чтение и запись требуют токен с нужными правами. Владелец может предоставить роль читателя или участника; слияние в основную ветку выполняет владелец. Issues, Merge Requests и публичные форки доступны в локальной версии.</p>',''),
                 '/privacy':('Приватность','<p>Сервис не требует email или телефон, не использует внешние шрифты или аналитику. Пароли хешируются scrypt; сессии и резервные коды хранятся в виде хешей.</p><p>Приватное хранилище контролируется владельцем сервера; это не сквозное шифрование. Псевдоним не гарантирует анонимность. Git-коммиты содержат имя автора и время.</p><p>Этот релиз предназначен только для локальных испытаний.</p>',''),
                 '/guidelines':('Правила площадки','<p>DarckHub поддерживает техническое творчество и добросовестные исследования. Тематика проекта сама по себе не является причиной ограничения доступа.</p><p>Запрещены атаки на пользователей, публикация украденных личных данных, эксплуатация людей и заведомо незаконная деятельность. Жалобы рассматриваются индивидуально, решения фиксируются с причиной.</p>',''),
-                '/status':('Статус','<p><i class="status-dot"></i>Локальный процесс работает.</p><p>Версия: v0.2.0 Git Core. Публичный onion-сервис ещё не запущен. Здесь нет внешнего мониторинга.</p>','')}
+                '/status':('Статус','<p><i class="status-dot"></i>Локальный процесс работает.</p><p>Версия: v0.3.0 Collaboration. Публичный onion-сервис ещё не запущен. Здесь нет внешнего мониторинга.</p>','')}
             if path in pages:
                 return v.information(ctx,*pages[path])
         raise HTTPError('404 Not Found','Страница не найдена')

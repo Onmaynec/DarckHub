@@ -83,6 +83,75 @@ CREATE TABLE IF NOT EXISTS moderation (
     repo_id INTEGER NOT NULL REFERENCES repositories(id),
     action TEXT NOT NULL, reason TEXT NOT NULL, created_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS follows (
+    follower_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    followed_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL, PRIMARY KEY(follower_id,followed_id),
+    CHECK(follower_id<>followed_id)
+);
+CREATE INDEX IF NOT EXISTS follows_target ON follows(followed_id);
+CREATE TABLE IF NOT EXISTS community_threads (
+    id INTEGER PRIMARY KEY, author_id INTEGER NOT NULL REFERENCES users(id),
+    category TEXT NOT NULL CHECK(category IN ('development','help','ideas','research')),
+    title TEXT NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'open' CHECK(state IN ('open','closed')),
+    hidden INTEGER NOT NULL DEFAULT 0 CHECK(hidden IN (0,1)),
+    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS community_threads_list ON community_threads(hidden,category,updated_at DESC);
+CREATE TABLE IF NOT EXISTS community_comments (
+    id INTEGER PRIMARY KEY, thread_id INTEGER NOT NULL REFERENCES community_threads(id) ON DELETE CASCADE,
+    author_id INTEGER NOT NULL REFERENCES users(id), body TEXT NOT NULL,
+    hidden INTEGER NOT NULL DEFAULT 0 CHECK(hidden IN (0,1)), created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS community_comments_thread ON community_comments(thread_id,id);
+CREATE TABLE IF NOT EXISTS organizations (
+    id INTEGER PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL, description TEXT NOT NULL,
+    owner_id INTEGER NOT NULL REFERENCES users(id),
+    visibility TEXT NOT NULL CHECK(visibility IN ('public','private')),
+    hidden INTEGER NOT NULL DEFAULT 0 CHECK(hidden IN (0,1)),
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS org_members (
+    org_id INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK(role IN ('manager','member')), created_at INTEGER NOT NULL,
+    PRIMARY KEY(org_id,user_id)
+);
+CREATE INDEX IF NOT EXISTS org_members_user ON org_members(user_id,org_id);
+CREATE TABLE IF NOT EXISTS org_invites (
+    org_id INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL, PRIMARY KEY(org_id,user_id)
+);
+CREATE INDEX IF NOT EXISTS org_invites_user ON org_invites(user_id,org_id);
+CREATE TABLE IF NOT EXISTS org_teams (
+    id INTEGER PRIMARY KEY, org_id INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    name TEXT NOT NULL, description TEXT NOT NULL, created_at INTEGER NOT NULL,
+    UNIQUE(org_id,name), UNIQUE(org_id,id)
+);
+CREATE TABLE IF NOT EXISTS org_team_members (
+    org_id INTEGER NOT NULL, team_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+    PRIMARY KEY(org_id,team_id,user_id),
+    FOREIGN KEY(org_id,team_id) REFERENCES org_teams(org_id,id) ON DELETE CASCADE,
+    FOREIGN KEY(org_id,user_id) REFERENCES org_members(org_id,user_id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS org_projects (
+    org_id INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    repo_id INTEGER NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+    PRIMARY KEY(org_id,repo_id)
+);
+CREATE TABLE IF NOT EXISTS community_reports (
+    id INTEGER PRIMARY KEY, reporter_id INTEGER NOT NULL REFERENCES users(id),
+    kind TEXT NOT NULL CHECK(kind IN ('thread','comment','org')), target_id INTEGER NOT NULL,
+    reason TEXT NOT NULL, created_at INTEGER NOT NULL, resolved INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS community_report_pending ON community_reports(reporter_id,kind,target_id) WHERE resolved=0;
+CREATE INDEX IF NOT EXISTS community_report_queue ON community_reports(resolved,id);
+CREATE TABLE IF NOT EXISTS community_moderation (
+    id INTEGER PRIMARY KEY, admin_id INTEGER NOT NULL REFERENCES users(id),
+    kind TEXT NOT NULL CHECK(kind IN ('thread','comment','org')), target_id INTEGER NOT NULL,
+    action TEXT NOT NULL CHECK(action IN ('hide','resolve','restore')), reason TEXT NOT NULL, created_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS attempts (
     subject TEXT PRIMARY KEY, count INTEGER NOT NULL, window_start INTEGER NOT NULL
 );
@@ -117,3 +186,4 @@ class Storage:
             db.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
             db.execute("DELETE FROM git_tokens WHERE expires_at <= ?", (now,))
             db.execute("DELETE FROM attempts WHERE window_start < ?", (now - 86400,))
+            db.execute("DELETE FROM org_invites WHERE created_at <= ?", (now - 14 * 86400,))

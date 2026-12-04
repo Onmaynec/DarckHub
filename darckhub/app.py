@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlencode
 
 from . import views as v
 from . import git_http, collaboration as c, collab_views as cv
+from . import community as community, community_views as community_ui
 from .access import role_for, can_view, can_write_ref, can_issue_token
 from .gitstore import GitStore, GitError
 from .security import (TOKEN, USERNAME, REPONAME, SESSION_SECONDS, digest, token,
@@ -365,6 +366,43 @@ class Application:
         fork_parent=db.execute("SELECT r.name,u.username FROM forks f JOIN repositories r ON r.id=f.parent_repo_id JOIN users u ON u.id=r.owner_id WHERE f.repo_id=? AND r.visibility='public' AND r.hidden=0",(repo['id'],)).fetchone()
         return v.repository(ctx,repo,files,filename,content,self.git.history(sid,ref),starred,tab,error,refs=refs,ref=ref,compare=compare,tokens=tokens,role=role,collab_html=collab_html,fork_parent=fork_parent)
 
+    def community_route(self,ctx,db,method,path,query,form):
+        if path=='/community' and method=='GET':
+            tab=first(query,'tab','threads')
+            if tab=='developers': return community_ui.developers(ctx,db,query)
+            if tab=='organizations': return community_ui.org_list(ctx,db,query)
+            if tab=='following':
+                if not ctx.user: return Response.redirect('/login')
+                return community_ui.following(ctx,db,query,REPO_SELECT)
+            if tab=='invites':
+                if not ctx.user: return Response.redirect('/login')
+                return community_ui.invites(ctx,db)
+            return community_ui.discussion_list(ctx,db,query)
+        if path in ('/community/thread','/community/org','/community/follow','/community/invite-accept','/community/invite-decline') and method=='POST':
+            if path.endswith('/thread'): destination=community.add_thread(db,ctx,form)
+            elif path.endswith('/org'): destination=community.add_org(db,ctx,form)
+            elif path.endswith('/follow'): destination=community.follow(db,ctx,first(form,'username'),first(form,'enabled'))
+            else: destination=community.invite_action(db,ctx,form,path.endswith('-accept'))
+            return Response.redirect(destination)
+        if path=='/community/moderation' and method=='GET':
+            return community_ui.moderation(ctx,db)
+        if path in ('/community/moderation/resolve','/community/moderation/restore') and method=='POST':
+            return Response.redirect(community.moderate(db,ctx,form,path.endswith('/restore')))
+        parts=path.split('/')
+        if len(parts) in (4,5) and parts[2]=='thread':
+            item=community.thread(db,parts[3])
+            if len(parts)==4 and method=='GET':
+                return community_ui.discussion_detail(ctx,db,item,query)
+            if len(parts)==5 and method=='POST':
+                return Response.redirect(community.thread_action(db,ctx,item,parts[4],form))
+        if len(parts) in (4,5) and parts[2]=='org':
+            org,role=community.organization(db,ctx,parts[3])
+            if len(parts)==4 and method=='GET':
+                return community_ui.org_detail(ctx,db,org,role,REPO_SELECT)
+            if len(parts)==5 and method=='POST':
+                return Response.redirect(community.org_action(db,ctx,org,role,parts[4],form))
+        raise HTTPError('404 Not Found','Страница не найдена')
+
     def route(self,ctx,db,method,path,query,form):
         if path in ('/login','/register','/recover'):
             if method=='GET':
@@ -382,6 +420,8 @@ class Application:
             if not ctx.user:
                 return Response.redirect('/login')
             return v.new_repo(ctx) if method=='GET' else self.create_repo(ctx,db,form)
+        if path=='/community' or path.startswith('/community/'):
+            return self.community_route(ctx,db,method,path,query,form)
         if path.startswith('/repo/'):
             return self.repository_route(ctx,db,method,path.split('/'),query,form)
         if path.startswith('/u/') and method=='GET':
@@ -390,7 +430,8 @@ class Application:
                 raise HTTPError('404 Not Found','Профиль не найден')
             own=ctx.user and ctx.user['id']==user['id']
             repos=db.execute(REPO_SELECT+" WHERE r.owner_id=?"+('' if own else " AND r.visibility='public' AND r.hidden=0")+' ORDER BY r.updated_at DESC LIMIT 100',(user['id'],)).fetchall()
-            return v.profile(ctx,user,repos)
+            subscribed=bool(ctx.user and db.execute('SELECT 1 FROM follows WHERE follower_id=? AND followed_id=?',(ctx.user['id'],user['id'])).fetchone())
+            return v.profile(ctx,user,repos,community_ui.follow_button(ctx,user,subscribed))
         if path=='/profile' and method=='POST':
             self.require_user(ctx)
             bio=first(form,'bio').strip()
@@ -427,11 +468,10 @@ class Application:
         if method=='GET':
             pages={
                 '/research':('Исследования','<span class="tag">Планируется · v0.5.0</span><p>Раздел научных и технических публикаций. Сейчас материалы можно размещать в собственном репозитории.</p><a href="/new">Создать репозиторий →</a>','research'),
-                '/community':('Сообщество','<span class="tag">Планируется · v0.4.0</span><p>Задачи, запросы слияния и участники доступны внутри репозитория. Общие обсуждения и организации планируются.</p><a href="/">Обзор репозиториев →</a>','community'),
-                '/docs':('Документация','<h2>Начало работы</h2><ol><li>Создайте аккаунт и сохраните резервный код.</li><li>Создайте публичный либо приватный репозиторий.</li><li>Через редактор добавляйте текстовые файлы и коммиты.</li></ol><h2>Collaboration v0.3.0</h2><p>Ветки, теги и сравнение доступны в репозитории. Clone, push и pull выполняются через локальный Smart HTTP; приватное чтение и запись требуют токен с нужными правами. Владелец может предоставить роль читателя или участника; слияние в основную ветку выполняет владелец. Issues, Merge Requests и публичные форки доступны в локальной версии.</p>',''),
-                '/privacy':('Приватность','<p>Сервис не требует email или телефон, не использует внешние шрифты или аналитику. Пароли хешируются scrypt; сессии и резервные коды хранятся в виде хешей.</p><p>Приватное хранилище контролируется владельцем сервера; это не сквозное шифрование. Псевдоним не гарантирует анонимность. Git-коммиты содержат имя автора и время.</p><p>Этот релиз предназначен только для локальных испытаний.</p>',''),
+                '/docs':('Документация','<h2>Начало работы</h2><ol><li>Создайте аккаунт и сохраните резервный код.</li><li>Создайте публичный либо приватный репозиторий.</li><li>Через редактор добавляйте текстовые файлы и коммиты.</li></ol><h2>Community v0.4.0</h2><p>Ветки, теги и сравнение доступны в репозитории. Clone, push и pull выполняются через локальный Smart HTTP; приватное чтение и запись требуют токен с нужными правами. Владелец может предоставить роль читателя или участника; слияние в основную ветку выполняет владелец. Issues, Merge Requests и публичные форки доступны в локальной версии.</p><h2>Сообщество</h2><p>Открывайте общие обсуждения, подписывайтесь на разработчиков и создавайте организации с командами. Приглашения подтверждает получатель. Членство в организации не даёт прав Git; приватные проекты не попадают в ленту.</p>',''),
+                '/privacy':('Приватность','<p>Сервис не требует email или телефон, не использует внешние шрифты или аналитику. Пароли хешируются scrypt; сессии и резервные коды хранятся в виде хешей.</p><p>Приватное хранилище контролируется владельцем сервера; это не сквозное шифрование. Псевдоним не гарантирует анонимность. Git-коммиты содержат имя автора и время.</p><p>Списки подписок доступны только владельцам; состав организаций доступен их участникам. Приватные организации не отображаются в публичном каталоге. Этот релиз предназначен только для локальных испытаний.</p>',''),
                 '/guidelines':('Правила площадки','<p>DarckHub поддерживает техническое творчество и добросовестные исследования. Тематика проекта сама по себе не является причиной ограничения доступа.</p><p>Запрещены атаки на пользователей, публикация украденных личных данных, эксплуатация людей и заведомо незаконная деятельность. Жалобы рассматриваются индивидуально, решения фиксируются с причиной.</p>',''),
-                '/status':('Статус','<p><i class="status-dot"></i>Локальный процесс работает.</p><p>Версия: v0.3.0 Collaboration. Публичный onion-сервис ещё не запущен. Здесь нет внешнего мониторинга.</p>','')}
+                '/status':('Статус','<p><i class="status-dot"></i>Локальный процесс работает.</p><p>Версия: v0.4.0 Community. Публичный onion-сервис ещё не запущен. Здесь нет внешнего мониторинга.</p>','')}
             if path in pages:
                 return v.information(ctx,*pages[path])
         raise HTTPError('404 Not Found','Страница не найдена')

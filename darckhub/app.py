@@ -1,0 +1,370 @@
+"""Локальное приложение WSGI. Никаких внешних сервисов и JavaScript."""
+import hmac
+import re
+import sqlite3
+import time
+import uuid
+from dataclasses import dataclass
+from http.cookies import SimpleCookie, CookieError
+from pathlib import Path
+from urllib.parse import parse_qs, urlencode
+
+from . import views as v
+from .gitstore import GitStore, GitError
+from .security import (TOKEN, USERNAME, REPONAME, SESSION_SECONDS, digest, token,
+                       password_hash, verify_password, valid_password, issue_session, consume_attempt)
+from .storage import Storage
+
+STATIC = Path(__file__).parent / "static"
+LANGUAGES = {'Другой','Rust','Python','Go','JavaScript','TypeScript','C','C++','Java','Markdown','Shell','HTML','CSS','SQL'}
+MAX_BODY = 600 * 1024
+REPO_SELECT = """SELECT r.*, u.username, (SELECT count(*) FROM stars s WHERE s.repo_id=r.id) AS star_count
+FROM repositories r JOIN users u ON u.id=r.owner_id"""
+HOST = re.compile(r"(?:127\.0\.0\.1|localhost)(?::[0-9]{1,5})?\Z", re.I)
+
+
+class HTTPError(Exception):
+    def __init__(self, status, message):
+        self.status, self.message = status, message
+
+
+@dataclass
+class Context:
+    user: object = None
+    session: str = ""
+    csrf: str = ""
+    new_cookie: str = ""
+
+
+@dataclass
+class Response:
+    body: str | bytes = ""
+    status: str = "200 OK"
+    headers: tuple = ()
+    mime: str = "text/html; charset=utf-8"
+
+    @classmethod
+    def redirect(cls, location):
+        return cls(status="303 See Other", headers=(("Location", location),))
+
+
+def first(params, key, default=""):
+    return params.get(key, [default])[0]
+
+
+def parse_form(env):
+    if env.get("CONTENT_TYPE", "").split(';')[0] != "application/x-www-form-urlencoded":
+        raise HTTPError("415 Unsupported Media Type", "Неподдерживаемый тип формы")
+    try:
+        length = int(env.get("CONTENT_LENGTH") or "0")
+    except ValueError:
+        raise HTTPError("400 Bad Request", "Некорректная длина запроса")
+    if not 0 <= length <= MAX_BODY:
+        raise HTTPError("413 Payload Too Large", "Слишком большой запрос")
+    try:
+        return parse_qs(env["wsgi.input"].read(length).decode("utf-8"), keep_blank_values=True, max_num_fields=20)
+    except (UnicodeError, ValueError):
+        raise HTTPError("400 Bad Request", "Некорректная форма")
+
+
+class Application:
+    def __init__(self, data_dir):
+        self.storage = Storage(data_dir)
+        self.git = GitStore(self.storage.repo_root)
+        self.dummy_hash = password_hash(token())
+        self.last_cleanup = 0
+
+    def session_context(self, env, db, create_session=False):
+        cookies = SimpleCookie()
+        try:
+            cookies.load(env.get("HTTP_COOKIE", ""))
+        except CookieError:
+            pass
+        secret = cookies["dh_session"].value if "dh_session" in cookies else ""
+        if TOKEN.fullmatch(secret):
+            row = db.execute("SELECT user_id,csrf FROM sessions WHERE token_hash=? AND expires_at>?",
+                             (digest(secret), int(time.time()))).fetchone()
+            if row:
+                user = db.execute("SELECT * FROM users WHERE id=?", (row['user_id'],)).fetchone() if row['user_id'] else None
+                return Context(user, secret, row['csrf'])
+        if create_session:
+            secret, csrf = issue_session(db, None)
+            return Context(None, secret, csrf, secret)
+        return Context()
+
+    def rotate(self, ctx, db, user_id):
+        if ctx.session:
+            db.execute("DELETE FROM sessions WHERE token_hash=?", (digest(ctx.session),))
+        secret, csrf = issue_session(db, user_id)
+        ctx.user = db.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone() if user_id else None
+        ctx.session, ctx.csrf, ctx.new_cookie = secret, csrf, secret
+
+    def __call__(self, env, start_response):
+        ctx = Context()
+        try:
+            if not HOST.fullmatch(env.get("HTTP_HOST", "")):
+                raise HTTPError("400 Bad Request", "Разрешён только локальный адрес")
+            method = env.get("REQUEST_METHOD", "GET")
+            if method not in ('GET','POST'):
+                raise HTTPError("405 Method Not Allowed", "Метод не поддерживается")
+            path = env.get("PATH_INFO", "/")
+            if len(path) > 1024 or len(env.get('QUERY_STRING','')) > 4096:
+                raise HTTPError("414 URI Too Long", "Слишком длинный адрес")
+            if method == 'GET' and path in ('/static/logo.webp','/static/style.css','/static/favicon.svg'):
+                filename = path.rsplit('/',1)[1]
+                mime = {'logo.webp':'image/webp','style.css':'text/css; charset=utf-8','favicon.svg':'image/svg+xml'}[filename]
+                response = Response((STATIC / filename).read_bytes(), mime=mime)
+            else:
+                if time.time() - self.last_cleanup > 300:
+                    self.storage.cleanup()
+                    self.last_cleanup = time.time()
+                try:
+                    query = parse_qs(env.get('QUERY_STRING',''), keep_blank_values=True, max_num_fields=20)
+                except ValueError:
+                    raise HTTPError("400 Bad Request", "Слишком много параметров")
+                form = parse_form(env) if method == 'POST' else {}
+                with self.storage.connect() as db:
+                    ctx = self.session_context(env, db, create_session=method == 'GET' and path in ('/login','/register','/recover'))
+                    if method == 'POST' and (not ctx.csrf or not TOKEN.fullmatch(first(form,'csrf')) or not hmac.compare_digest(ctx.csrf, first(form,'csrf'))):
+                        raise HTTPError("403 Forbidden", "Сессия формы устарела. Откройте страницу заново.")
+                    response = self.route(ctx, db, method, path, query, form)
+        except HTTPError as exc:
+            response = Response(v.information(ctx, exc.status.split(' ',1)[0], f'<p>{v.e(exc.message)}</p><a href="/">Вернуться на главную</a>'), exc.status)
+        except (GitError, sqlite3.Error, OSError):
+            response = Response(v.information(ctx,"Ошибка", "<p>Операция не выполнена. Проверьте доступность локального хранилища и Git.</p>"), "500 Internal Server Error")
+        if isinstance(response, str):
+            response = Response(response)
+        body = response.body.encode('utf-8') if isinstance(response.body,str) else response.body
+        headers = [("Content-Type",response.mime),("Content-Length",str(len(body))),
+                   ("Cache-Control","no-store"),("X-Content-Type-Options","nosniff"),
+                   ("Referrer-Policy","no-referrer"),("X-Frame-Options","DENY"),
+                   ("Content-Security-Policy","default-src 'none'; style-src 'self'; img-src 'self'; script-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"),
+                   ("Permissions-Policy","camera=(), microphone=(), geolocation=()")]
+        if ctx.new_cookie:
+            headers.append(("Set-Cookie", f"dh_session={ctx.new_cookie}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_SECONDS}"))
+        headers.extend(response.headers)
+        start_response(response.status, headers)
+        return [body]
+
+    def require_user(self, ctx):
+        if not ctx.user:
+            raise HTTPError("403 Forbidden", "Войдите в аккаунт для этого действия")
+        return ctx.user
+
+    def repo(self, ctx, db, username, name):
+        repo = db.execute(REPO_SELECT+" WHERE u.username=? AND r.name=?", (username,name)).fetchone()
+        if not repo or ((repo['visibility']=='private' or repo['hidden']) and (not ctx.user or ctx.user['id']!=repo['owner_id'])):
+            raise HTTPError("404 Not Found", "Репозиторий не найден")
+        return repo
+
+    def authenticate(self, ctx, db, path, form):
+        mode = path[1:]
+        name = first(form,"username").strip().lower()
+        password = first(form,"password")
+        if not USERNAME.fullmatch(name) or not valid_password(password):
+            return Response(v.auth(ctx,mode,"Проверьте псевдоним (3–32 символа) и пароль (12–128 символов)."), "400 Bad Request")
+        if not consume_attempt(db,"global-auth",80,600) or not consume_attempt(db,mode+":"+name):
+            return Response(v.auth(ctx,mode,"Слишком много попыток. Повторите позже."), "429 Too Many Requests")
+        if mode != 'login' and password != first(form,'confirm'):
+            return Response(v.auth(ctx,mode,"Пароли не совпадают."), "400 Bad Request")
+        row = db.execute("SELECT * FROM users WHERE username=?",(name,)).fetchone()
+        if mode == 'login':
+            verified = verify_password(password,row['password_hash'] if row else self.dummy_hash)
+            if not row or not verified:
+                return Response(v.auth(ctx,mode,"Неверный псевдоним или пароль."), "401 Unauthorized")
+            self.rotate(ctx,db,row['id'])
+            db.execute("DELETE FROM attempts WHERE subject=?", (mode+":"+name,))
+            return Response.redirect('/')
+        recovery = token()
+        if mode == 'register':
+            if row:
+                return Response(v.auth(ctx,mode,"Этот псевдоним уже занят."), "409 Conflict")
+            cursor = db.execute("INSERT INTO users(username,password_hash,recovery_hash,created_at) VALUES (?,?,?,?)",
+                                (name,password_hash(password),digest(recovery),int(time.time())))
+            self.rotate(ctx,db,cursor.lastrowid)
+        else:
+            old = first(form,"recovery")
+            if not row or not TOKEN.fullmatch(old) or not hmac.compare_digest(row['recovery_hash'],digest(old)):
+                return Response(v.auth(ctx,mode,"Псевдоним или резервный код неверны."), "401 Unauthorized")
+            db.execute("UPDATE users SET password_hash=?, recovery_hash=? WHERE id=?",(password_hash(password),digest(recovery),row['id']))
+            db.execute("DELETE FROM sessions WHERE user_id=?",(row['id'],))
+            self.rotate(ctx,db,row['id'])
+        return Response(v.recovery(ctx,recovery,mode=='recover'))
+
+    def catalog(self,ctx,db,query,mine=False):
+        q = first(query,'q')[:120].strip()
+        language = first(query,'lang')[:50]
+        if language not in LANGUAGES:
+            language = ''
+        sort = first(query,'sort','updated')
+        orders = {'updated':'r.updated_at DESC, r.id DESC','stars':'star_count DESC, r.id DESC','name':'r.name ASC, r.id ASC'}
+        if sort not in orders:
+            sort='updated'
+        try:
+            page=max(1,min(1000,int(first(query,'page','1'))))
+        except ValueError:
+            page=1
+        scope = 'r.owner_id=?' if mine else "r.visibility='public' AND r.hidden=0"
+        scope_params = [ctx.user['id']] if mine else []
+        where=scope+" AND (instr(lower(r.name),lower(?))>0 OR instr(lower(u.username),lower(?))>0 OR instr(lower(r.description),lower(?))>0)"
+        params=scope_params+[q,q,q]
+        if language:
+            where+=' AND r.language=?'
+            params.append(language)
+        repos=db.execute(REPO_SELECT+' WHERE '+where+' ORDER BY '+orders[sort]+' LIMIT 20 OFFSET ?',params+[(page-1)*20]).fetchall()
+        total=db.execute('SELECT count(*) FROM repositories r JOIN users u ON u.id=r.owner_id WHERE '+where,params).fetchone()[0]
+        languages=db.execute('SELECT r.language,count(*) count FROM repositories r WHERE '+scope+' GROUP BY r.language ORDER BY count DESC,language',scope_params).fetchall()
+        stats={'repos':db.execute("SELECT count(*) FROM repositories WHERE visibility='public' AND hidden=0").fetchone()[0],
+               'users':db.execute('SELECT count(*) FROM users').fetchone()[0],
+               'stars':db.execute("SELECT count(*) FROM stars s JOIN repositories r ON r.id=s.repo_id WHERE r.visibility='public' AND r.hidden=0").fetchone()[0]}
+        return v.explore(ctx,repos,stats,languages,q,sort,language,mine,page,total)
+
+    def create_repo(self,ctx,db,form):
+        name=first(form,'name').strip().lower()
+        description=first(form,'description').strip()
+        language=first(form,'language','Другой')
+        visibility=first(form,'visibility','public')
+        if not REPONAME.fullmatch(name) or name.endswith('.git') or len(description)>320 or language not in LANGUAGES or visibility not in ('public','private'):
+            return Response(v.new_repo(ctx,"Проверьте имя, описание и параметры репозитория."),"400 Bad Request")
+        if db.execute('SELECT id FROM repositories WHERE owner_id=? AND name=?',(ctx.user['id'],name)).fetchone():
+            return Response(v.new_repo(ctx,"Репозиторий с таким именем уже существует."),"409 Conflict")
+        if db.execute('SELECT count(*) FROM repositories WHERE owner_id=?',(ctx.user['id'],)).fetchone()[0]>=100:
+            return Response(v.new_repo(ctx,"Достигнут лимит локальной версии: 100 репозиториев."),"409 Conflict")
+        storage_id=uuid.uuid4().hex
+        now=int(time.time())
+        try:
+            db.execute("INSERT INTO repositories(owner_id,name,description,language,visibility,storage_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",(ctx.user['id'],name,description,language,visibility,storage_id,now,now))
+            self.git.init(storage_id,name,ctx.user['username'])
+        except GitError:
+            db.execute('DELETE FROM repositories WHERE storage_id=?',(storage_id,))
+            return Response(v.new_repo(ctx,"Git не смог создать репозиторий."),"500 Internal Server Error")
+        return Response.redirect(f'/repo/{ctx.user["username"]}/{name}')
+
+    def repository_route(self,ctx,db,method,parts,query,form):
+        if len(parts) not in (4,5):
+            raise HTTPError("404 Not Found","Страница не найдена")
+        repo=self.repo(ctx,db,parts[2],parts[3])
+        path=v.repo_url(repo)
+        action=parts[4] if len(parts)==5 else ''
+        owner=ctx.user and ctx.user['id']==repo['owner_id']
+        sid=repo['storage_id']
+        if action=='edit':
+            if not owner:
+                raise HTTPError("403 Forbidden","Изменять файлы может только владелец")
+            if method=='GET':
+                filename=first(query,'file')
+                content=self.git.read(sid,filename) if filename else ''
+                return v.editor(ctx,repo,self.git.head(sid),filename,content)
+            filename=first(form,'file')
+            content=first(form,'content')
+            try:
+                if len(self.git.files(sid))>=200 and filename not in {f for f,_ in self.git.files(sid)}:
+                    raise GitError("Достигнут лимит: 200 файлов")
+                if not consume_attempt(db,"commit:"+str(ctx.user['id']),60,600):
+                    raise GitError("Слишком много коммитов. Повторите позже.")
+                self.git.commit_file(sid,ctx.user['username'],filename,content,first(form,'message'),expected_head=first(form,'head'))
+                db.execute('UPDATE repositories SET updated_at=? WHERE id=?',(int(time.time()),repo['id']))
+            except GitError as exc:
+                # Сохраняем старый ожидаемый HEAD: повторная отправка не должна перезаписывать чужой коммит.
+                return Response(v.editor(ctx,repo,first(form,'head'),filename,content,str(exc)),"400 Bad Request")
+            return Response.redirect(f'{path}?'+urlencode({'file':filename}))
+        if action in ('star','report') and method=='POST':
+            self.require_user(ctx)
+            if action=='star':
+                if db.execute('DELETE FROM stars WHERE user_id=? AND repo_id=?',(ctx.user['id'],repo['id'])).rowcount==0:
+                    db.execute('INSERT INTO stars VALUES (?,?)',(ctx.user['id'],repo['id']))
+            else:
+                reason=first(form,'reason').strip()
+                if owner or repo['visibility']!='public' or not 1<=len(reason)<=500:
+                    raise HTTPError('400 Bad Request','Некорректная жалоба')
+                if not consume_attempt(db,'report:'+str(ctx.user['id']),5,600):
+                    return Response(v.information(ctx,'Слишком много жалоб','<p>Повторите позже.</p>'),'429 Too Many Requests')
+                db.execute('INSERT INTO reports(reporter_id,repo_id,reason,created_at) VALUES (?,?,?,?)',(ctx.user['id'],repo['id'],reason,int(time.time())))
+                return v.information(ctx,'Жалоба отправлена',f'<p>Жалоба передана на рассмотрение.</p><a href="{path}">Вернуться к репозиторию</a>')
+            return Response.redirect(path)
+        if action or method!='GET':
+            raise HTTPError('404 Not Found','Страница не найдена')
+        files=self.git.files(sid)
+        filename=first(query,'file','README.md')
+        tab=first(query,'tab','code')
+        error=''
+        content=None
+        if tab!='commits':
+            tab='code'
+            try:
+                content=self.git.read(sid,filename)
+            except GitError as exc:
+                error=str(exc)
+        starred=bool(ctx.user and db.execute('SELECT 1 FROM stars WHERE user_id=? AND repo_id=?',(ctx.user['id'],repo['id'])).fetchone())
+        return v.repository(ctx,repo,files,filename,content,self.git.history(sid),starred,tab,error)
+
+    def route(self,ctx,db,method,path,query,form):
+        if path in ('/login','/register','/recover'):
+            if method=='GET':
+                return v.auth(ctx,path[1:])
+            return self.authenticate(ctx,db,path,form)
+        if path=='/logout' and method=='POST':
+            self.rotate(ctx,db,None)
+            return Response.redirect('/')
+        if path=='/' and method=='GET':
+            return self.catalog(ctx,db,query)
+        if path=='/mine' and method=='GET':
+            if not ctx.user: return Response.redirect('/login')
+            return self.catalog(ctx,db,query,True)
+        if path=='/new':
+            if not ctx.user:
+                return Response.redirect('/login')
+            return v.new_repo(ctx) if method=='GET' else self.create_repo(ctx,db,form)
+        if path.startswith('/repo/'):
+            return self.repository_route(ctx,db,method,path.split('/'),query,form)
+        if path.startswith('/u/') and method=='GET':
+            user=db.execute('SELECT * FROM users WHERE username=?',(path[3:],)).fetchone()
+            if not user:
+                raise HTTPError('404 Not Found','Профиль не найден')
+            own=ctx.user and ctx.user['id']==user['id']
+            repos=db.execute(REPO_SELECT+" WHERE r.owner_id=?"+('' if own else " AND r.visibility='public' AND r.hidden=0")+' ORDER BY r.updated_at DESC LIMIT 100',(user['id'],)).fetchall()
+            return v.profile(ctx,user,repos)
+        if path=='/profile' and method=='POST':
+            self.require_user(ctx)
+            bio=first(form,'bio').strip()
+            if len(bio)>500:
+                raise HTTPError('400 Bad Request','Описание слишком длинное')
+            db.execute('UPDATE users SET bio=? WHERE id=?',(bio,ctx.user['id']))
+            return Response.redirect('/u/'+ctx.user['username'])
+        if path in ('/admin','/admin/report','/admin/restore'):
+            if not ctx.user or not ctx.user['admin']:
+                raise HTTPError('403 Forbidden','Требуются права администратора')
+            if path=='/admin' and method=='GET':
+                reports=db.execute("SELECT p.id report_id,p.reason,p.created_at,r.name,u.username FROM reports p JOIN repositories r ON r.id=p.repo_id JOIN users u ON u.id=r.owner_id WHERE p.resolved=0 AND r.visibility='public' ORDER BY p.created_at DESC").fetchall()
+                hidden=db.execute(REPO_SELECT+" WHERE r.visibility='public' AND r.hidden=1 ORDER BY r.updated_at DESC").fetchall()
+                audit=db.execute("SELECT m.action,m.reason,m.created_at,r.name,u.username FROM moderation m JOIN repositories r ON r.id=m.repo_id JOIN users u ON u.id=r.owner_id ORDER BY m.id DESC LIMIT 50").fetchall()
+                return v.admin(ctx,reports,hidden,audit)
+            if path=='/admin/restore' and method=='POST':
+                repo=db.execute("SELECT id FROM repositories WHERE id=? AND visibility='public' AND hidden=1",(first(form,'repo_id'),)).fetchone()
+                reason=first(form,'reason').strip()
+                if not repo or not 1<=len(reason)<=500:
+                    raise HTTPError('400 Bad Request','Некорректное решение')
+                db.execute('UPDATE repositories SET hidden=0 WHERE id=?',(repo['id'],))
+                db.execute('INSERT INTO moderation(admin_id,repo_id,action,reason,created_at) VALUES (?,?,?,?,?)',(ctx.user['id'],repo['id'],'restore',reason,int(time.time())))
+                return Response.redirect('/admin')
+            if path=='/admin/report' and method=='POST':
+                report=db.execute("SELECT p.*,r.visibility FROM reports p JOIN repositories r ON r.id=p.repo_id WHERE p.id=? AND p.resolved=0",(first(form,'report_id'),)).fetchone()
+                action=first(form,'action'); reason=first(form,'reason').strip()
+                if not report or report['visibility']!='public' or action not in ('hide','resolve') or not 1<=len(reason)<=500:
+                    raise HTTPError('400 Bad Request','Некорректное решение')
+                if action=='hide':
+                    db.execute('UPDATE repositories SET hidden=1 WHERE id=?',(report['repo_id'],))
+                db.execute('UPDATE reports SET resolved=1 WHERE id=?',(report['id'],))
+                db.execute('INSERT INTO moderation(admin_id,repo_id,action,reason,created_at) VALUES (?,?,?,?,?)',(ctx.user['id'],report['repo_id'],action,reason,int(time.time())))
+                return Response.redirect('/admin')
+        if method=='GET':
+            pages={
+                '/research':('Исследования','<span class="tag">Планируется · v0.5.0</span><p>Раздел научных и технических публикаций. Сейчас материалы можно размещать в собственном репозитории.</p><a href="/new">Создать репозиторий →</a>','research'),
+                '/community':('Сообщество','<span class="tag">Планируется · v0.4.0</span><p>Обсуждения, команды и совместная работа будут добавлены после развития Git-ядра.</p><a href="/">Обзор репозиториев →</a>','community'),
+                '/docs':('Документация','<h2>Начало работы</h2><ol><li>Создайте аккаунт и сохраните резервный код.</li><li>Создайте публичный либо приватный репозиторий.</li><li>Через редактор добавляйте текстовые файлы и коммиты.</li></ol><h2>Ограничения v0.1.0</h2><p>Одна ветка main, до 200 текстовых файлов по 128 КиБ, локальный запуск. Сетевой clone/push/pull, совместная разработка и onion-развёртывание пока не поддерживаются.</p>',''),
+                '/privacy':('Приватность','<p>Сервис не требует email или телефон, не использует внешние шрифты или аналитику. Пароли хешируются scrypt; сессии и резервные коды хранятся в виде хешей.</p><p>Приватное хранилище контролируется владельцем сервера; это не сквозное шифрование. Псевдоним не гарантирует анонимность. Git-коммиты содержат имя автора и время.</p><p>Этот релиз предназначен только для локальных испытаний.</p>',''),
+                '/guidelines':('Правила площадки','<p>DarckHub поддерживает техническое творчество и добросовестные исследования. Тематика проекта сама по себе не является причиной ограничения доступа.</p><p>Запрещены атаки на пользователей, публикация украденных личных данных, эксплуатация людей и заведомо незаконная деятельность. Жалобы рассматриваются индивидуально, решения фиксируются с причиной.</p>',''),
+                '/status':('Статус','<p><i class="status-dot"></i>Локальный процесс работает.</p><p>Версия: v0.1.0 Foundation. Публичный onion-сервис ещё не запущен. Здесь нет внешнего мониторинга.</p>','')}
+            if path in pages:
+                return v.information(ctx,*pages[path])
+        raise HTTPError('404 Not Found','Страница не найдена')

@@ -10,6 +10,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlencode
 
 from . import views as v
+from . import git_http
 from .gitstore import GitStore, GitError
 from .security import (TOKEN, USERNAME, REPONAME, SESSION_SECONDS, digest, token,
                        password_hash, verify_password, valid_password, issue_session, consume_attempt)
@@ -34,6 +35,7 @@ class Context:
     session: str = ""
     csrf: str = ""
     new_cookie: str = ""
+    origin: str = "http://127.0.0.1:8766"
 
 
 @dataclass
@@ -110,7 +112,10 @@ class Application:
             path = env.get("PATH_INFO", "/")
             if len(path) > 1024 or len(env.get('QUERY_STRING','')) > 4096:
                 raise HTTPError("414 URI Too Long", "Слишком длинный адрес")
-            if method == 'GET' and path in ('/static/logo.webp','/static/style.css','/static/favicon.svg'):
+            if path.startswith('/git/'):
+                with self.storage.connect() as db:
+                    response = git_http.handle(self.git,db,env,path)
+            elif method == 'GET' and path in ('/static/logo.webp','/static/style.css','/static/favicon.svg'):
                 filename = path.rsplit('/',1)[1]
                 mime = {'logo.webp':'image/webp','style.css':'text/css; charset=utf-8','favicon.svg':'image/svg+xml'}[filename]
                 response = Response((STATIC / filename).read_bytes(), mime=mime)
@@ -125,6 +130,7 @@ class Application:
                 form = parse_form(env) if method == 'POST' else {}
                 with self.storage.connect() as db:
                     ctx = self.session_context(env, db, create_session=method == 'GET' and path in ('/login','/register','/recover'))
+                    ctx.origin = 'http://' + env['HTTP_HOST']
                     if method == 'POST' and (not ctx.csrf or not TOKEN.fullmatch(first(form,'csrf')) or not hmac.compare_digest(ctx.csrf, first(form,'csrf'))):
                         raise HTTPError("403 Forbidden", "Сессия формы устарела. Откройте страницу заново.")
                     response = self.route(ctx, db, method, path, query, form)
@@ -188,6 +194,7 @@ class Application:
                 return Response(v.auth(ctx,mode,"Псевдоним или резервный код неверны."), "401 Unauthorized")
             db.execute("UPDATE users SET password_hash=?, recovery_hash=? WHERE id=?",(password_hash(password),digest(recovery),row['id']))
             db.execute("DELETE FROM sessions WHERE user_id=?",(row['id'],))
+            db.execute("DELETE FROM git_tokens WHERE user_id=?",(row['id'],))
             self.rotate(ctx,db,row['id'])
         return Response(v.recovery(ctx,recovery,mode=='recover'))
 
@@ -248,26 +255,55 @@ class Application:
         action=parts[4] if len(parts)==5 else ''
         owner=ctx.user and ctx.user['id']==repo['owner_id']
         sid=repo['storage_id']
+        ref=first(form,'ref','refs/heads/main') if method=='POST' else first(query,'ref','refs/heads/main')
+        if action in ('ref','git-token','revoke-token') and method=='POST':
+            if not owner:
+                raise HTTPError('403 Forbidden','Требуются права владельца')
+            if action=='ref':
+                try:
+                    if len(self.git.refs(sid))>=200:
+                        raise GitError('Достигнут лимит refs для веб-интерфейса')
+                    new_ref=self.git.create_ref(sid,first(form,'kind'),first(form,'name'),first(form,'source'))
+                except GitError as exc:
+                    return Response(v.information(ctx,'Не удалось создать ref',f'<p>{v.e(exc)}</p><a href="{v.url(path,tab="refs")}">К веткам и тегам</a>'),'400 Bad Request')
+                db.execute('UPDATE repositories SET updated_at=? WHERE id=?',(int(time.time()),repo['id']))
+                return Response.redirect(path+'?'+urlencode({'ref':new_ref,'tab':'refs'}))
+            if action=='revoke-token':
+                db.execute('DELETE FROM git_tokens WHERE id=? AND repo_id=? AND user_id=?',(first(form,'token_id'),repo['id'],ctx.user['id']))
+                return Response.redirect(path+'?tab=access')
+            label=first(form,'label').strip(); scope=first(form,'scope')
+            now=int(time.time())
+            if not 1<=len(label)<=60 or scope not in ('read','write'):
+                raise HTTPError('400 Bad Request','Проверьте имя и права токена')
+            if db.execute('SELECT count(*) FROM git_tokens WHERE repo_id=? AND expires_at>?',(repo['id'],now)).fetchone()[0]>=10:
+                raise HTTPError('409 Conflict','Лимит: 10 активных токенов на репозиторий')
+            secret=git_http.PREFIX+token()
+            db.execute('INSERT INTO git_tokens(token_hash,repo_id,user_id,label,scope,created_at,expires_at) VALUES (?,?,?,?,?,?,?)',
+                       (digest(secret),repo['id'],ctx.user['id'],label,scope,now,now+git_http.TTL))
+            return v.git_secret(ctx,repo,secret)
         if action=='edit':
             if not owner:
                 raise HTTPError("403 Forbidden","Изменять файлы может только владелец")
+            if not ref.startswith('refs/heads/') or ref not in self.git.refs(sid):
+                raise HTTPError('404 Not Found','Ветка не найдена или недоступна для записи')
             if method=='GET':
                 filename=first(query,'file')
-                content=self.git.read(sid,filename) if filename else ''
-                return v.editor(ctx,repo,self.git.head(sid),filename,content)
+                head=self.git.head(sid,ref)
+                content=self.git.read_at(sid,filename,head) if filename else ''
+                return v.editor(ctx,repo,head,filename,content,ref=ref)
             filename=first(form,'file')
             content=first(form,'content')
             try:
-                if len(self.git.files(sid))>=200 and filename not in {f for f,_ in self.git.files(sid)}:
-                    raise GitError("Достигнут лимит: 200 файлов")
+                files=self.git.files(sid,ref)
+                if len(files)>=200 and filename not in {f for f,_ in files}:
+                    raise GitError("Достигнут лимит веб-редактора: 200 файлов")
                 if not consume_attempt(db,"commit:"+str(ctx.user['id']),60,600):
                     raise GitError("Слишком много коммитов. Повторите позже.")
-                self.git.commit_file(sid,ctx.user['username'],filename,content,first(form,'message'),expected_head=first(form,'head'))
+                self.git.commit_file(sid,ctx.user['username'],filename,content,first(form,'message'),expected_head=first(form,'head'),ref=ref)
                 db.execute('UPDATE repositories SET updated_at=? WHERE id=?',(int(time.time()),repo['id']))
             except GitError as exc:
-                # Сохраняем старый ожидаемый HEAD: повторная отправка не должна перезаписывать чужой коммит.
-                return Response(v.editor(ctx,repo,first(form,'head'),filename,content,str(exc)),"400 Bad Request")
-            return Response.redirect(f'{path}?'+urlencode({'file':filename}))
+                return Response(v.editor(ctx,repo,first(form,'head'),filename,content,str(exc),ref=ref),"400 Bad Request")
+            return Response.redirect(path+'?'+urlencode({'file':filename,'ref':ref}))
         if action in ('star','report') and method=='POST':
             self.require_user(ctx)
             if action=='star':
@@ -284,19 +320,37 @@ class Application:
             return Response.redirect(path)
         if action or method!='GET':
             raise HTTPError('404 Not Found','Страница не найдена')
-        files=self.git.files(sid)
-        filename=first(query,'file','README.md')
+        refs=self.git.refs(sid)
+        if ref not in refs:
+            raise HTTPError('404 Not Found','Ветка или тег не найдены')
+        try:
+            head=self.git.resolve(sid,ref)
+        except GitError:
+            raise HTTPError('400 Bad Request','Выбранный тег не указывает на коммит')
+        files=self.git.files_at(sid,head)
+        filename=first(query,'file','README.md' if any(f=='README.md' for f,_ in files) else (files[0][0] if files else ''))
         tab=first(query,'tab','code')
-        error=''
-        content=None
-        if tab!='commits':
+        if tab not in ('code','commits','refs','compare','access'):
             tab='code'
+        error=''; content=None; compare=None; tokens=[]
+        if tab=='code' and filename:
             try:
-                content=self.git.read(sid,filename)
+                content=self.git.read_at(sid,filename,head)
             except GitError as exc:
                 error=str(exc)
+        if tab=='compare':
+            base=first(query,'base','refs/heads/main')
+            target=first(query,'target',next((x for x in refs if x!=base),base))
+            try:
+                stat,patch,truncated=self.git.compare(sid,base,target)
+                compare=(base,target,stat,patch,truncated)
+            except GitError as exc:
+                error=str(exc)
+                compare=(base,target,'','',False)
+        if tab=='access' and owner:
+            tokens=db.execute('SELECT id,label,scope,expires_at FROM git_tokens WHERE repo_id=? AND user_id=? AND expires_at>? ORDER BY id DESC',(repo['id'],ctx.user['id'],int(time.time()))).fetchall()
         starred=bool(ctx.user and db.execute('SELECT 1 FROM stars WHERE user_id=? AND repo_id=?',(ctx.user['id'],repo['id'])).fetchone())
-        return v.repository(ctx,repo,files,filename,content,self.git.history(sid),starred,tab,error)
+        return v.repository(ctx,repo,files,filename,content,self.git.history(sid,ref),starred,tab,error,refs=refs,ref=ref,compare=compare,tokens=tokens)
 
     def route(self,ctx,db,method,path,query,form):
         if path in ('/login','/register','/recover'):
@@ -361,10 +415,10 @@ class Application:
             pages={
                 '/research':('Исследования','<span class="tag">Планируется · v0.5.0</span><p>Раздел научных и технических публикаций. Сейчас материалы можно размещать в собственном репозитории.</p><a href="/new">Создать репозиторий →</a>','research'),
                 '/community':('Сообщество','<span class="tag">Планируется · v0.4.0</span><p>Обсуждения, команды и совместная работа будут добавлены после развития Git-ядра.</p><a href="/">Обзор репозиториев →</a>','community'),
-                '/docs':('Документация','<h2>Начало работы</h2><ol><li>Создайте аккаунт и сохраните резервный код.</li><li>Создайте публичный либо приватный репозиторий.</li><li>Через редактор добавляйте текстовые файлы и коммиты.</li></ol><h2>Ограничения v0.1.0</h2><p>Одна ветка main, до 200 текстовых файлов по 128 КиБ, локальный запуск. Сетевой clone/push/pull, совместная разработка и onion-развёртывание пока не поддерживаются.</p>',''),
+                '/docs':('Документация','<h2>Начало работы</h2><ol><li>Создайте аккаунт и сохраните резервный код.</li><li>Создайте публичный либо приватный репозиторий.</li><li>Через редактор добавляйте текстовые файлы и коммиты.</li></ol><h2>Git Core v0.2.0</h2><p>Ветки, теги и сравнение доступны в репозитории. Clone, push и pull выполняются через локальный Smart HTTP; приватное чтение и запись требуют токен с нужными правами. Публичный доступ и совместная разработка ещё не реализованы.</p>',''),
                 '/privacy':('Приватность','<p>Сервис не требует email или телефон, не использует внешние шрифты или аналитику. Пароли хешируются scrypt; сессии и резервные коды хранятся в виде хешей.</p><p>Приватное хранилище контролируется владельцем сервера; это не сквозное шифрование. Псевдоним не гарантирует анонимность. Git-коммиты содержат имя автора и время.</p><p>Этот релиз предназначен только для локальных испытаний.</p>',''),
                 '/guidelines':('Правила площадки','<p>DarckHub поддерживает техническое творчество и добросовестные исследования. Тематика проекта сама по себе не является причиной ограничения доступа.</p><p>Запрещены атаки на пользователей, публикация украденных личных данных, эксплуатация людей и заведомо незаконная деятельность. Жалобы рассматриваются индивидуально, решения фиксируются с причиной.</p>',''),
-                '/status':('Статус','<p><i class="status-dot"></i>Локальный процесс работает.</p><p>Версия: v0.1.0 Foundation. Публичный onion-сервис ещё не запущен. Здесь нет внешнего мониторинга.</p>','')}
+                '/status':('Статус','<p><i class="status-dot"></i>Локальный процесс работает.</p><p>Версия: v0.2.0 Git Core. Публичный onion-сервис ещё не запущен. Здесь нет внешнего мониторинга.</p>','')}
             if path in pages:
                 return v.information(ctx,*pages[path])
         raise HTTPError('404 Not Found','Страница не найдена')

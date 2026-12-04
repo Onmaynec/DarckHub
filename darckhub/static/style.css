@@ -20,3 +20,24 @@
 .collab-status.closed { color:#b0a7af; }
 .review-meta code { overflow-wrap:anywhere; }
 .repo-tabs { flex-wrap:wrap; }
+
+/* Community: обсуждения, подписки, организации. */
+.community-grid { grid-template-columns:minmax(180px,235px) minmax(0,1fr); max-width:1250px; margin:0 auto; }
+.community-panel { padding:22px; }
+.community-panel h1,.community-panel h3 { overflow-wrap:anywhere; }
+.community-panel h1 { margin-bottom:8px; }
+.community-panel .discussion-row > div { min-width:0; }
+.community-panel .discussion-row { flex-wrap:wrap; }
+.community-panel .discussion-row .stack { gap:8px; }
+.community-panel .developer-info { display:flex; align-items:flex-start; gap:12px; }
+.community-panel .mini-avatar { width:42px; height:42px; font-size:20px; flex-shrink:0; margin:0; }
+.community-panel .pagination { margin-bottom:14px; }
+.report-form { margin:12px 0; color:var(--muted); font-size:12px; }
+.report-form summary { cursor:pointer; padding:6px 0; }
+.report-form form { margin-top:8px; }
+.community-panel .collab-form > .stack { margin:12px 0; }
+@media(max-width:760px) {
+    .community-grid { grid-template-columns:minmax(0,1fr); }
+    .community-panel { padding:14px; }
+    .community-grid aside .panel:last-child { display:none; }
+}

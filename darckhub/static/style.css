@@ -5,3 +5,18 @@
 @media(max-width:640px){.topbar{padding:8px 12px;gap:8px}.brand{width:152px}.global-search{order:4;flex-basis:100%;max-width:none}.account{gap:5px}.account .button,.account button{font-size:11px;padding:6px 8px;min-height:32px}.topbar nav{gap:14px;overflow:auto;height:32px}.topbar nav a{font-size:11px}.statusbar{padding:6px 12px}.version{font-size:10px}.content{padding:9px}.workspace,.profile-grid{grid-template-columns:minmax(0,1fr)}.explore-grid>aside:first-child{grid-template-columns:repeat(auto-fit,minmax(145px,1fr))}.workspace>aside:last-child{grid-template-columns:1fr}.panel{padding:12px}.catalog{padding:12px}.repo-row{gap:9px}.repo-meta{padding-left:0}.repo-symbol{width:32px;height:32px}.repo-details h3{font-size:15px}.repo-heading h1{font-size:22px}.repo-tabs{overflow-x:auto;flex-wrap:nowrap}.code-panel{padding:0}.file-tree{max-height:220px;overflow:auto}.auth-wrap{margin:15px auto}.auth{padding:18px}.footer-links{margin-left:0}.statusbar .version{white-space:nowrap}}
 .syntax-comment{color:#8fbd98}.syntax-keyword{color:#f18cb3}.syntax-string{color:#edc77b}.syntax-number{color:#8cb5ee}
 .ref-selector{margin-bottom:14px;gap:6px}.git-section{padding:16px;min-width:0}.git-section>h2{margin-bottom:14px}.git-form{padding:16px 0;border-top:1px solid var(--border);margin-top:16px}.ref-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 0;border-bottom:1px solid var(--border);overflow-wrap:anywhere}.ref-row p{margin:2px 0 0}.clone-command,.diff-summary{background:var(--canvas);border:1px solid var(--border);border-radius:4px;padding:12px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}.diff-view{font:12px/1.6 var(--mono);max-height:65vh;overflow:auto;border:1px solid var(--border);background:var(--canvas);white-space:pre;display:block}.diff-view>div{min-width:max-content;padding:0 10px}.diff-add{background:#10291e;color:#a7e6bf}.diff-remove{background:#39161f;color:#ffb3c0}.diff-header{background:#20202a;color:#a8bee6}.ref-row>div{min-width:0}
+
+/* Collaboration — компактные обсуждения, без внешних ресурсов. */
+.discussion-row { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:14px 0; border-bottom:1px solid var(--border); }
+.discussion-row > div { min-width:0; overflow-wrap:anywhere; }
+.discussion-row p, .discussion-comment p { margin:6px 0; }
+.collab-filters { margin:12px 0; flex-wrap:wrap; }
+.collab-form { margin-top:24px; padding-top:16px; border-top:1px solid var(--border); }
+.discussion-heading { margin-top:16px; align-items:flex-start; }
+.discussion-heading h2, .discussion-text, .review-meta { white-space:pre-wrap; overflow-wrap:anywhere; }
+.discussion-comment, .review-meta { padding:12px; border:1px solid var(--border); border-radius:6px; margin:12px 0; }
+.collab-status.open { color:#80d2aa; }
+.collab-status.merged { color:#b5a3f4; }
+.collab-status.closed { color:#b0a7af; }
+.review-meta code { overflow-wrap:anywhere; }
+.repo-tabs { flex-wrap:wrap; }

@@ -202,3 +202,87 @@ class GitStore:
             commit = self.run(folder, *args, extra_env=env).decode().strip()
             self.run(folder, "update-ref", ref, commit, parent or "0" * len(commit), extra_env=env)
             return commit
+
+    def fork(self, source_id, target_id):
+        """Независимая bare-копия публичного проекта, без hardlinks и общих объектов."""
+        source=self.folder(source_id)
+        target=self.folder(target_id)
+        if self.size(source_id)>MAX_REPO_BYTES or target.exists():
+            raise GitError('Не удалось создать форк: превышен размер или каталог занят')
+        try:
+            result=subprocess.run(['git','-c','core.hooksPath='+os.devnull,'clone','--bare',
+                                   '--no-local','--no-hardlinks','--template=','--',str(source),str(target)],
+                                  capture_output=True,timeout=30,env=git_env())
+            if result.returncode:
+                raise GitError('Git не смог создать форк')
+            # Не оставляем remote со служебным файловым путём исходного проекта.
+            self.run(target,'config','--remove-section','remote.origin')
+        except (OSError,subprocess.TimeoutExpired,GitError) as exc:
+            shutil.rmtree(target,ignore_errors=True)
+            raise GitError('Git не смог создать форк') from exc
+
+    def import_commit(self, target_folder, source_id, oid):
+        if not OBJECT_ID.fullmatch(oid):
+            raise GitError('Некорректный объект Git')
+        # Источник задаётся внутренним UUID из базы. Не передаются URL или произвольные refspec.
+        self.run(target_folder,'-c','fetch.fsckObjects=true','fetch','--no-tags','--no-recurse-submodules',
+                 '--no-write-fetch-head','--',str(self.folder(source_id)),oid)
+
+    def diff_objects(self, folder, left, right):
+        if not OBJECT_ID.fullmatch(left) or not OBJECT_ID.fullmatch(right):
+            raise GitError('Некорректный объект Git')
+        flags=('--no-ext-diff','--no-textconv','--no-color','--no-renames')
+        stat=self.run(folder,'diff',*flags,'--stat',left,right,'--').decode('utf-8','replace')
+        patch=self.run(folder,'diff',*flags,'--patch',left,right,'--')
+        return stat[:24000],patch[:MAX_FILE].decode('utf-8','replace'),len(patch)>MAX_FILE
+
+    def request_diff(self, target_id, source_id, target_oid, source_oid):
+        if target_id==source_id:
+            folder=self.folder(target_id)
+            base=self.run(folder,'merge-base',target_oid,source_oid).decode().strip()
+            return self.diff_objects(folder,base,source_oid)
+        # Просмотр MR из форка не добавляет объекты в основной репозиторий.
+        with tempfile.TemporaryDirectory(dir=self.root) as temp:
+            folder=Path(temp)/'review.git'
+            self.run(folder,'init','--bare','--template=','--object-format=sha1')
+            self.import_commit(folder,target_id,target_oid)
+            self.import_commit(folder,source_id,source_oid)
+            base=self.run(folder,'merge-base',target_oid,source_oid).decode().strip()
+            return self.diff_objects(folder,base,source_oid)
+
+    def merge_request(self, target_id, source_id, target_ref, source_ref,
+                      expected_target, expected_source, username, number):
+        """Слияние рассмотренного снимка. CAS защищает целевую ветку; конфликт не меняет refs."""
+        if not target_ref.startswith('refs/heads/') or not source_ref.startswith('refs/heads/'):
+            raise GitError('MR может объединять только ветки')
+        self.check_write(target_id)
+        if self.resolve(target_id,target_ref)!=expected_target or self.resolve(source_id,source_ref)!=expected_source:
+            raise GitError('Ветки изменились. Обновите снимок MR и проверьте diff повторно.')
+        folder=self.folder(target_id)
+        if target_id!=source_id:
+            if self.size(source_id)+self.size(target_id)>MAX_REPO_BYTES:
+                raise GitError('Недостаточно места для импорта изменений форка')
+            self.import_commit(folder,source_id,expected_source)
+        try:
+            base=self.run(folder,'merge-base',expected_target,expected_source).decode().strip()
+        except GitError as exc:
+            raise GitError('Ветки не имеют общей истории') from exc
+        if base==expected_source:
+            raise GitError('Все изменения уже включены в целевую ветку')
+        if base==expected_target:
+            merged=expected_source
+        else:
+            try:
+                tree=self.run(folder,'merge-tree','--write-tree',expected_target,expected_source).decode().splitlines()[0]
+            except (GitError,IndexError) as exc:
+                raise GitError('Конфликт слияния или недоступен merge-tree. Исправьте изменения в Git.') from exc
+            if not OBJECT_ID.fullmatch(tree):
+                raise GitError('Не удалось объединить деревья Git')
+            env={'GIT_AUTHOR_NAME':username,'GIT_COMMITTER_NAME':username,
+                 'GIT_AUTHOR_EMAIL':username+'@darckhub.invalid','GIT_COMMITTER_EMAIL':username+'@darckhub.invalid'}
+            merged=self.run(folder,'commit-tree',tree,'-p',expected_target,'-p',expected_source,
+                            '-m',f'Merge request #{number}',extra_env=env).decode().strip()
+        if not OBJECT_ID.fullmatch(merged):
+            raise GitError('Не удалось создать коммит слияния')
+        self.run(folder,'update-ref',target_ref,merged,expected_target)
+        return merged

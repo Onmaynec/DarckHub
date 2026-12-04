@@ -23,6 +23,14 @@ CREATE TABLE IF NOT EXISTS repositories (
     created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
     UNIQUE(owner_id,name)
 );
+CREATE TABLE IF NOT EXISTS git_tokens (
+    id INTEGER PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE,
+    repo_id INTEGER NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    label TEXT NOT NULL, scope TEXT NOT NULL CHECK(scope IN ('read','write')),
+    created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS git_token_repo ON git_tokens(repo_id,user_id);
 CREATE TABLE IF NOT EXISTS stars (
     user_id INTEGER NOT NULL REFERENCES users(id),
     repo_id INTEGER NOT NULL REFERENCES repositories(id), PRIMARY KEY(user_id,repo_id)
@@ -69,4 +77,5 @@ class Storage:
         with self.connect() as db:
             now = int(time.time())
             db.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
+            db.execute("DELETE FROM git_tokens WHERE expires_at <= ?", (now,))
             db.execute("DELETE FROM attempts WHERE window_start < ?", (now - 86400,))

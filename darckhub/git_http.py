@@ -1,0 +1,218 @@
+"""Smart HTTP только для локального Git-клиента. Без CGI-путей от пользователя."""
+import base64
+import binascii
+import gzip
+import io
+import re
+import subprocess
+import time
+import zlib
+from dataclasses import dataclass
+import os
+
+from .gitstore import MAX_REPO_BYTES, git_env, GitError, safe_ref
+from .security import TOKEN, digest, consume_attempt
+
+MAX_REQUEST = 8 * 1024 * 1024
+PATH = re.compile(r'/git/([a-z0-9][a-z0-9_-]{2,31})/([a-z0-9][a-z0-9_.-]{0,62})\.git/(info/refs|git-upload-pack|git-receive-pack)\Z')
+TTL = 30 * 24 * 60 * 60
+PREFIX = 'dhg_'
+
+
+@dataclass
+class GitResponse:
+    body: bytes = b''
+    status: str = '200 OK'
+    headers: tuple = ()
+    mime: str = 'text/plain; charset=utf-8'
+
+
+def response(status, message, challenge=False):
+    return GitResponse(message.encode('utf-8'),status,(("WWW-Authenticate",'Basic realm="DarckHub Git"'),) if challenge else ())
+
+
+def denied():
+    # Одинаковый ответ для неизвестного и недоступного приватного репозитория.
+    return response('401 Unauthorized','Git authentication required.\n',True)
+
+
+def credentials(env):
+    auth = env.get('HTTP_AUTHORIZATION','')
+    if not auth or len(auth)>512 or not auth.startswith('Basic '):
+        return None
+    try:
+        user,secret = base64.b64decode(auth[6:],validate=True).decode('ascii').split(':',1)
+    except (ValueError,UnicodeError,binascii.Error):
+        return None
+    if not secret.startswith(PREFIX) or not TOKEN.fullmatch(secret[len(PREFIX):]):
+        return None
+    return user,digest(secret)
+
+
+def request_body(env):
+    if env.get('HTTP_TRANSFER_ENCODING'):
+        raise ValueError('Chunked HTTP is not supported.')
+    try:
+        length = int(env.get('CONTENT_LENGTH') or '0')
+    except ValueError:
+        raise ValueError('Invalid content length.')
+    if not 0 <= length <= MAX_REQUEST:
+        raise OverflowError('Git request exceeds 8 MiB.')
+    data = env['wsgi.input'].read(length)
+    if len(data) != length:
+        raise ValueError('Incomplete request.')
+    encoding = env.get('HTTP_CONTENT_ENCODING','')
+    if encoding == 'gzip':
+        try:
+            with gzip.GzipFile(fileobj=io.BytesIO(data)) as stream:
+                data=stream.read(MAX_REQUEST+1)
+        except (OSError, EOFError, zlib.error):
+            raise ValueError('Invalid gzip payload.')
+        if len(data)>MAX_REQUEST:
+            raise OverflowError('Git request exceeds 8 MiB.')
+    elif encoding not in ('','identity'):
+        raise ValueError('Unsupported content encoding.')
+    return data
+
+
+def check_receive_commands(body):
+    """Проверяем только pkt-line команд до pack: запрет удаления, перезаписи тегов и чужих namespace."""
+    offset=0
+    count=0
+    while offset+4<=len(body):
+        prefix=body[offset:offset+4]
+        if not re.fullmatch(b'[0-9a-fA-F]{4}',prefix):
+            raise ValueError('Invalid Git packet.')
+        length=int(prefix,16)
+        if length==0:
+            if not count:
+                raise ValueError('Empty Git receive request.')
+            return
+        if not 4<=length<=65520 or offset+length>len(body):
+            raise ValueError('Invalid Git packet length.')
+        payload=body[offset+4:offset+length].rstrip(b'\n')
+        offset+=length
+        if count==0:
+            payload=payload.partition(b'\0')[0]
+        try:
+            old,new,ref=payload.decode('ascii').split(' ')
+        except (ValueError,UnicodeError):
+            raise ValueError('Unsupported Git receive command.')
+        if not re.fullmatch(r'[0-9a-f]{40}',old) or not re.fullmatch(r'[0-9a-f]{40}',new):
+            raise ValueError('Invalid Git object identifier.')
+        if not any(ref.startswith(p) and safe_ref(ref[len(p):]) for p in ('refs/heads/','refs/tags/')):
+            raise PermissionError('Only branches and tags may be pushed.')
+        if new=='0'*40 or (ref.startswith('refs/tags/') and old!='0'*40):
+            raise PermissionError('Ref deletion and tag replacement are disabled.')
+        count+=1
+        if count>200:
+            raise ValueError('Too many Git receive commands.')
+    raise ValueError('Missing Git flush packet.')
+
+
+def cgi(git, repo, env, endpoint, service, body, writing):
+    # Не передаём произвольные CGI-заголовки, Cookie, Authorization или пользовательский путь.
+    cgi_env = git_env()
+    cgi_env.update(GIT_PROJECT_ROOT=str(git.root), GIT_HTTP_EXPORT_ALL='1',
+                   PATH_INFO='/' + git.folder(repo['storage_id']).name + '/' + endpoint,
+                   REQUEST_METHOD=env['REQUEST_METHOD'],
+                   QUERY_STRING='service='+service if endpoint=='info/refs' else '',
+                   CONTENT_TYPE=env.get('CONTENT_TYPE','') if body else '',
+                   CONTENT_LENGTH=str(len(body)), REMOTE_ADDR='127.0.0.1')
+    if writing:
+        cgi_env['REMOTE_USER']=repo['username']
+    if env.get('HTTP_GIT_PROTOCOL') in ('version=1','version=2'):
+        cgi_env['HTTP_GIT_PROTOCOL']=env['HTTP_GIT_PROTOCOL']
+    args=['git','-c','core.hooksPath='+os.devnull,'-c','http.getanyfile=false',
+          '-c','http.receivepack='+('true' if writing else 'false'),'-c','http.uploadpack=true',
+          '-c','receive.denyDeletes=true','-c','receive.denyNonFastForwards=true',
+          '-c','receive.fsckObjects=true','-c','receive.maxInputSize='+str(MAX_REQUEST),
+          '-c','transfer.hideRefs=refs/','-c','transfer.hideRefs=!refs/heads/',
+          '-c','transfer.hideRefs=!refs/tags/','http-backend']
+    try:
+        result=subprocess.run(args,input=body,capture_output=True,timeout=30,env=cgi_env)
+    except (OSError,subprocess.TimeoutExpired):
+        return response('503 Service Unavailable','Git backend unavailable.\n')
+    raw=result.stdout
+    if b'\r\n\r\n' in raw:
+        header,payload=raw.split(b'\r\n\r\n',1)
+    elif b'\n\n' in raw:
+        header,payload=raw.split(b'\n\n',1)
+    else:
+        return response('502 Bad Gateway','Git backend failed.\n')
+    if len(header)>8192 or len(payload)>MAX_REPO_BYTES+MAX_REQUEST:
+        return response('502 Bad Gateway','Git backend response exceeds limits.\n')
+    headers={}
+    for line in header.splitlines():
+        name, sep, value=line.partition(b':')
+        if sep:
+            headers[name.lower()]=value.strip().decode('ascii','replace')
+    status=headers.get(b'status','200 OK')
+    if not re.fullmatch(r'[1-5][0-9]{2} [A-Za-z ]+',status):
+        return response('502 Bad Gateway','Invalid backend response.\n')
+    if not status.startswith('200'):
+        return response(status,'Git operation failed.\n')
+    expected='application/x-'+service+('-advertisement' if endpoint=='info/refs' else '-result')
+    if result.returncode or headers.get(b'content-type')!=expected:
+        return response('502 Bad Gateway','Invalid Git backend response.\n')
+    return GitResponse(payload,status,mime=expected)
+
+
+def handle(git, db, env, path):
+    match=PATH.fullmatch(path)
+    if not match:
+        return response('404 Not Found','Git endpoint not found.\n')
+    username,name,endpoint=match.groups()
+    method=env['REQUEST_METHOD']
+    query=env.get('QUERY_STRING','')
+    if endpoint=='info/refs' and method=='GET':
+        if query not in ('service=git-upload-pack','service=git-receive-pack'):
+            return response('400 Bad Request','Unsupported Git service.\n')
+        service=query.split('=')[1]
+        if env.get('CONTENT_LENGTH') not in ('',None,'0'):
+            return response('400 Bad Request','Unexpected body.\n')
+    elif endpoint in ('git-upload-pack','git-receive-pack') and method=='POST' and not query:
+        service=endpoint
+        if env.get('CONTENT_TYPE')!='application/x-'+service+'-request':
+            return response('415 Unsupported Media Type','Invalid Git content type.\n')
+    else:
+        return response('405 Method Not Allowed','Unsupported Git method.\n')
+    writing=service=='git-receive-pack'
+    repo=db.execute('SELECT r.*,u.username FROM repositories r JOIN users u ON u.id=r.owner_id WHERE u.username=? AND r.name=?',(username,name)).fetchone()
+    auth=credentials(env)
+    grant=None
+    if auth and repo and auth[0]==username:
+        grant=db.execute('SELECT scope FROM git_tokens WHERE token_hash=? AND repo_id=? AND user_id=? AND expires_at>?',
+                         (auth[1],repo['id'],repo['owner_id'],int(time.time()))).fetchone()
+    if not repo or (env.get('HTTP_AUTHORIZATION') and not grant) or ((repo['visibility']!='public' or repo['hidden'] or writing) and not grant):
+        if not consume_attempt(db,'git-auth-global',120,600):
+            return response('429 Too Many Requests','Too many authentication attempts.\n')
+        return denied()
+    if writing and grant['scope']!='write':
+        return response('403 Forbidden','Write token required.\n')
+    if writing and not consume_attempt(db,'git-write:'+str(repo['id']),60,600):
+        return response('429 Too Many Requests','Too many Git requests.\n')
+    if writing:
+        try:
+            # Запас перед приёмом pack; не является строгой дисковой квотой.
+            if git.size(repo['storage_id'])>MAX_REPO_BYTES-MAX_REQUEST:
+                return response('413 Payload Too Large','Repository storage limit reached.\n')
+        except (GitError,OSError):
+            return response('503 Service Unavailable','Repository unavailable.\n')
+    try:
+        body=request_body(env) if method=='POST' else b''
+    except OverflowError as exc:
+        return response('413 Payload Too Large',str(exc))
+    except ValueError as exc:
+        return response('400 Bad Request',str(exc))
+    if writing and method=='POST':
+        try:
+            check_receive_commands(body)
+        except PermissionError as exc:
+            return response('403 Forbidden',str(exc))
+        except ValueError as exc:
+            return response('400 Bad Request',str(exc))
+    result=cgi(git,repo,env,endpoint,service,body,writing)
+    if writing and method=='POST' and result.status=='200 OK':
+        db.execute('UPDATE repositories SET updated_at=? WHERE id=?',(int(time.time()),repo['id']))
+    return result

@@ -153,6 +153,36 @@ def main():
                     member.screenshot(path=str(output/'community-mobile.png'),full_page=True)
                     member_ctx.close()
 
+                    # v0.5.0 Research Hub: пустой реальный каталог и личный черновик.
+                    page.goto(base+'/research')
+                    assert page.get_by_role('heading',name='Каталог исследований').is_visible()
+                    assert page.get_by_text('0 результатов · страница 1').is_visible()
+                    page.screenshot(path=str(output/'research-catalog.png'),full_page=True)
+                    page.goto(base+'/research/new')
+                    draft_form=page.locator('form[action="/research/new"]')
+                    draft_form.locator('input[name=title]').fill('Проверка Research Hub')
+                    draft_form.locator('textarea[name=abstract]').fill('Личный черновик для исследования.')
+                    draft_form.locator('select[name=category]').select_option('engineering')
+                    draft_form.locator('select[name=kind]').select_option('experiment')
+                    draft_form.locator('select[name=scope]').select_option('public')
+                    draft_form.locator('button').click()
+                    assert page.get_by_role('heading',name='Проверка Research Hub').is_visible()
+                    draft_url=page.url
+                    isolated=browser.new_context(java_script_enabled=False)
+                    outsider=isolated.new_page()
+                    assert outsider.goto(draft_url).status==404
+                    outsider.goto(base+'/research?q=Проверка')
+                    assert outsider.get_by_text('Проверка Research Hub',exact=True).count()==0
+                    isolated.close()
+                    page.goto(base+'/research?tab=drafts')
+                    assert page.get_by_text('Проверка Research Hub',exact=True).is_visible()
+                    page.screenshot(path=str(output/'research-drafts.png'),full_page=True)
+                    page.set_viewport_size({'width':390,'height':844})
+                    page.goto(base+'/research?tab=drafts')
+                    assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
+                    page.screenshot(path=str(output/'research-mobile.png'),full_page=True)
+                    page.set_viewport_size({'width':1440,'height':900})
+
                     page.goto(base+'/')
                     assert page.get_by_role('heading',name='Обзор репозиториев').is_visible()
                     assert page.get_by_text('private-notes').count()==0

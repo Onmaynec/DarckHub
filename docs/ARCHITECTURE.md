@@ -47,6 +47,13 @@ WSGI → маршруты и проверки доступа → SQLite (мет�
 
 При запуске создаются добавочные таблицы `git_tokens`, `repo_members`, `forks`, `issues`, `issue_comments`, `merge_requests`, `merge_comments` и индексы без изменения существующих строк. В v0.4.0 добавляются `follows`, `community_threads`, `community_comments`, `organizations`, `org_members`, `org_invites`, `org_teams`, `org_team_members`, `org_projects`, `community_reports`, `community_moderation`. Перед обновлением остановите сервер и сохраните каталог данных.
 
+## Research Workspace (ветка v0.5.0-dev)
+
+Теперь `storage.py` управляет добавочной версией SQLite через транзакцию
+`BEGIN IMMEDIATE`. Новые модули: `research_schema.py` (схема),
+`research.py` (права, фильтры, доменные операции) и `research_views.py`
+(серверные представления). Подробности: [Research Architecture](RESEARCH-ARCHITECTURE.md).
+
 ## План перехода
 
 Стабильная схема хранилища и разделение модулей позволяют отдельно мигрировать метаданные, сохраняя исходные bare Git-репозитории. Целевой план Rust/Axum + PostgreSQL будет проверен отдельно; текущий релиз сознательно не выдаётся за реализацию этого стека.

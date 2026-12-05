@@ -41,3 +41,34 @@
     .community-panel { padding:14px; }
     .community-grid aside .panel:last-child { display:none; }
 }
+
+/* Research Workspace — этапы 01–02. */
+.research-panel { padding:22px; min-width:0; }
+.research-panel h1,.research-panel h3 { overflow-wrap:anywhere; }
+.research-panel > .heading-row { margin-bottom:16px; }
+.research-filters { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
+.research-filters .filter-search { grid-column:1/-1; }
+.research-filters .actions { align-items:end; }
+.research-card-list { display:grid; gap:12px; padding:16px 0; }
+.research-card { background:var(--raised); border:1px solid var(--border); border-radius:var(--radius); padding:16px; min-width:0; overflow-wrap:anywhere; }
+.research-card-heading { display:flex; align-items:flex-start; justify-content:space-between; flex-wrap:wrap; gap:12px; }
+.research-card-heading > div { min-width:0; flex:1 1 200px; }
+.research-card h3 { margin:8px 0; }
+.research-card-meta { display:flex; flex-wrap:wrap; gap:10px 18px; font-size:12px; color:var(--muted); margin:10px 0; overflow-wrap:anywhere; }
+.research-card-meta a,.research-card-meta span { display:inline-flex; align-items:center; gap:5px; }
+.research-tags { display:flex; flex-wrap:wrap; gap:4px; margin:10px 0; }
+.research-state { font-size:11px; border:1px solid var(--border); padding:2px 8px; border-radius:4px; background:var(--canvas); }
+.research-state.published { color:#80d2aa; }
+.research-state.draft { color:#e7bc70; }
+.research-state.archived { color:var(--muted); }
+.research-counter { display:flex; flex-direction:column; gap:4px; padding:12px; background:var(--canvas); border:1px solid var(--border); border-radius:var(--radius); }
+.research-counter strong { font:700 28px var(--mono); color:var(--hover); }
+.research-counter span { font-size:12px; color:var(--muted); }
+.research-title { margin-top:16px; }
+.research-text { white-space:pre-wrap; overflow-wrap:anywhere; overflow:auto; max-height:60vh; padding:14px; background:var(--canvas); border:1px solid var(--border); border-radius:var(--radius); }
+.research-panel h2 { margin-top:22px; }
+.research-panel .stack { margin:14px 0; }
+@media(max-width:640px) {
+    .research-panel { padding:14px; }
+    .research-filters { grid-template-columns:minmax(0,1fr); }
+}

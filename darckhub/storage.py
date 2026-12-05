@@ -4,6 +4,8 @@ import sqlite3
 import time
 from pathlib import Path
 
+from . import research_schema
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE,
@@ -160,6 +162,18 @@ CREATE INDEX IF NOT EXISTS session_expiry ON sessions(expires_at);
 """
 
 
+def execute_schema(db, script):
+    """DDL без неявного COMMIT, который выполняет sqlite3.executescript."""
+    statement = ''
+    for line in script.splitlines(keepends=True):
+        statement += line
+        if sqlite3.complete_statement(statement):
+            db.execute(statement)
+            statement = ''
+    if statement.strip():
+        raise sqlite3.DatabaseError('Незавершённая команда миграции')
+
+
 class Storage:
     def __init__(self, path):
         self.path = Path(path).resolve()
@@ -167,12 +181,30 @@ class Storage:
         self.repo_root = self.path / "repositories"
         self.repo_root.mkdir(mode=0o700, exist_ok=True)
         with self.connect() as db:
-            db.executescript(SCHEMA)
+            # Один lock и одна транзакция: при ошибке не остаётся половины миграции.
+            db.execute('BEGIN IMMEDIATE')
+            version = db.execute('PRAGMA user_version').fetchone()[0]
+            if version > research_schema.SCHEMA_VERSION or version < 0:
+                raise sqlite3.DatabaseError('Версия схемы не поддерживается; не изменяйте базу')
+            execute_schema(db, SCHEMA)  # прежние добавочные таблицы v0.1–v0.4
+            migrations = {1: research_schema.SCHEMA}
+            for target in range(version+1,research_schema.SCHEMA_VERSION+1):
+                if target not in migrations:
+                    raise sqlite3.DatabaseError('Отсутствует обязательная миграция')
+                execute_schema(db,migrations[target])
+                db.execute(f'PRAGMA user_version={target}')
+            # При повторном запуске не пересоздаём отсутствующие таблицы Research:
+            # повреждённое хранилище должно восстанавливаться из резервной копии.
+            tables={row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            revision_trigger=db.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='research_revision_immutable'").fetchone()
+            if not research_schema.TABLES.issubset(tables) or not revision_trigger:
+                raise sqlite3.DatabaseError('Не найдена схема Research; восстановите резервную копию')
 
     @contextlib.contextmanager
     def connect(self):
         db = sqlite3.connect(self.path / "darckhub.sqlite3", timeout=10)
         db.row_factory = sqlite3.Row
+        db.create_function("dh_casefold",1,lambda text: text.casefold() if text else "",deterministic=True)
         db.execute("PRAGMA foreign_keys=ON")
         try:
             with db:

@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlencode
 from . import views as v
 from . import git_http, collaboration as c, collab_views as cv
 from . import community as community, community_views as community_ui
+from . import research as research, research_views as research_ui
 from .access import role_for, can_view, can_write_ref, can_issue_token
 from .gitstore import GitStore, GitError
 from .security import (TOKEN, USERNAME, REPONAME, SESSION_SECONDS, digest, token,
@@ -403,6 +404,37 @@ class Application:
                 return Response.redirect(community.org_action(db,ctx,org,role,parts[4],form))
         raise HTTPError('404 Not Found','Страница не найдена')
 
+    def research_route(self,ctx,db,method,path,query,form):
+        if path=='/research' and method=='GET':
+            tab=first(query,'tab','catalog')
+            if tab not in research_ui.TABS:
+                raise HTTPError('404 Not Found','Раздел не найден')
+            if tab!='catalog' and not ctx.user:
+                return Response.redirect('/login')
+            if tab=='notes':
+                return research_ui.notes(ctx,db,query)
+            return research_ui.library(ctx,db,tab,query)
+        if path=='/research/new':
+            if method=='GET':
+                if not ctx.user: return Response.redirect('/login')
+                return research_ui.create_form(ctx,db)
+            item=research.create_draft(db,ctx,form)
+            return Response.redirect(f'/research/draft/{item}')
+        if path=='/research/bookmark' and method=='POST':
+            item=c.identifier(first(form,'item'))
+            research.set_bookmark(db,ctx,item,first(form,'enabled'))
+            return Response.redirect('/research?tab=bookmarks')
+        parts=path.split('/')
+        if len(parts)==4 and method=='GET':
+            item=c.identifier(parts[3])
+            if parts[2]=='work':
+                return research_ui.detail(ctx,db,research.published_detail(db,ctx,item))
+            if parts[2]=='draft':
+                return research_ui.detail(ctx,db,research.draft_detail(db,ctx,item),draft=True)
+            if parts[2]=='note':
+                return research_ui.note(ctx,research.note_detail(db,ctx,item))
+        raise HTTPError('404 Not Found','Страница не найдена')
+
     def route(self,ctx,db,method,path,query,form):
         if path in ('/login','/register','/recover'):
             if method=='GET':
@@ -420,6 +452,8 @@ class Application:
             if not ctx.user:
                 return Response.redirect('/login')
             return v.new_repo(ctx) if method=='GET' else self.create_repo(ctx,db,form)
+        if path=='/research' or path.startswith('/research/'):
+            return self.research_route(ctx,db,method,path,query,form)
         if path=='/community' or path.startswith('/community/'):
             return self.community_route(ctx,db,method,path,query,form)
         if path.startswith('/repo/'):
@@ -467,11 +501,10 @@ class Application:
                 return Response.redirect('/admin')
         if method=='GET':
             pages={
-                '/research':('Исследования','<span class="tag">Планируется · v0.5.0</span><p>Раздел научных и технических публикаций. Сейчас материалы можно размещать в собственном репозитории.</p><a href="/new">Создать репозиторий →</a>','research'),
-                '/docs':('Документация','<h2>Начало работы</h2><ol><li>Создайте аккаунт и сохраните резервный код.</li><li>Создайте публичный либо приватный репозиторий.</li><li>Через редактор добавляйте текстовые файлы и коммиты.</li></ol><h2>Community v0.4.0</h2><p>Ветки, теги и сравнение доступны в репозитории. Clone, push и pull выполняются через локальный Smart HTTP; приватное чтение и запись требуют токен с нужными правами. Владелец может предоставить роль читателя или участника; слияние в основную ветку выполняет владелец. Issues, Merge Requests и публичные форки доступны в локальной версии.</p><h2>Сообщество</h2><p>Открывайте общие обсуждения, подписывайтесь на разработчиков и создавайте организации с командами. Приглашения подтверждает получатель. Членство в организации не даёт прав Git; приватные проекты не попадают в ленту.</p>',''),
+                '/docs':('Документация','<h2>Начало работы</h2><ol><li>Создайте аккаунт и сохраните резервный код.</li><li>Создайте публичный либо приватный репозиторий.</li><li>Через редактор добавляйте текстовые файлы и коммиты.</li></ol><h2>Community v0.4.0</h2><p>Ветки, теги и сравнение доступны в репозитории. Clone, push и pull выполняются через локальный Smart HTTP; приватное чтение и запись требуют токен с нужными правами. Владелец может предоставить роль читателя или участника; слияние в основную ветку выполняет владелец. Issues, Merge Requests и публичные форки доступны в локальной версии.</p><h2>Сообщество</h2><p>Открывайте общие обсуждения, подписывайтесь на разработчиков и создавайте организации с командами. Приглашения подтверждает получатель. Членство в организации не даёт прав Git; приватные проекты не попадают в ленту.</p><h2>Research Workspace (в разработке)</h2><p>Каталог исследований, фильтры и личные карточки черновиков доступны в <a href="/research">Research Hub</a>. Публикация и история редакций будут добавлены на этапе 03.</p>',''),
                 '/privacy':('Приватность','<p>Сервис не требует email или телефон, не использует внешние шрифты или аналитику. Пароли хешируются scrypt; сессии и резервные коды хранятся в виде хешей.</p><p>Приватное хранилище контролируется владельцем сервера; это не сквозное шифрование. Псевдоним не гарантирует анонимность. Git-коммиты содержат имя автора и время.</p><p>Списки подписок доступны только владельцам; состав организаций доступен их участникам. Приватные организации не отображаются в публичном каталоге. Этот релиз предназначен только для локальных испытаний.</p>',''),
                 '/guidelines':('Правила площадки','<p>DarckHub поддерживает техническое творчество и добросовестные исследования. Тематика проекта сама по себе не является причиной ограничения доступа.</p><p>Запрещены атаки на пользователей, публикация украденных личных данных, эксплуатация людей и заведомо незаконная деятельность. Жалобы рассматриваются индивидуально, решения фиксируются с причиной.</p>',''),
-                '/status':('Статус','<p><i class="status-dot"></i>Локальный процесс работает.</p><p>Версия: v0.4.0 Community. Публичный onion-сервис ещё не запущен. Здесь нет внешнего мониторинга.</p>','')}
+                '/status':('Статус','<p><i class="status-dot"></i>Локальный процесс работает.</p><p>Версия: v0.5.0-dev Research Workspace (этапы 01–02). Публичный onion-сервис ещё не запущен. Здесь нет внешнего мониторинга.</p>','')}
             if path in pages:
                 return v.information(ctx,*pages[path])
         raise HTTPError('404 Not Found','Страница не найдена')

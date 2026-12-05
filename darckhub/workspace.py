@@ -191,11 +191,11 @@ def snippet_rows(db,ctx,query):
         clauses.append(r.public_sql())
     elif mode=='mine':
         clauses.append('p.author_id=?');args.append(user)
-    q=value(query,'q')[:120].strip();lang=value(query,'language')
-    tag=value(query,'tag')[:32].strip().casefold()
+    q=r.search_value(query,'q',120);lang=value(query,'language')
+    tag=r.search_value(query,'tag',32).casefold()
     if q:
-        clauses.append('(instr(dh_casefold(v.title),?)>0 OR instr(dh_casefold(v.description),?)>0)')
-        args.extend([q.casefold()]*2)
+        clauses.append('(instr(dh_casefold(v.title),?)>0 OR instr(dh_casefold(v.description),?)>0 OR instr(dh_casefold(v.code),?)>0 OR EXISTS(SELECT 1 FROM research_snippet_revision_tags t WHERE t.snippet_id=p.id AND t.revision=p.head_revision AND instr(t.tag,?)>0))')
+        args.extend([q.casefold()]*4)
     if lang not in LANGUAGES: lang=''
     if lang:
         clauses.append('v.language=?');args.append(lang)
@@ -311,7 +311,7 @@ def note_tags(db,item):
 
 def note_rows(db,ctx,query):
     user=r.require(ctx);archive='1' if value(query,'archive')=='1' else '0'
-    q=value(query,'q')[:120].strip();tag=value(query,'tag')[:32].strip().casefold()
+    q=r.search_value(query,'q',120);tag=r.search_value(query,'tag',32).casefold()
     folder=value(query,'folder')
     args=[user,int(archive)];clauses=['n.owner_id=?','n.archived=?']
     if folder=='none':
@@ -430,7 +430,7 @@ def collection_rows(db,ctx,query):
     ]
     args=[a for _,params in sources for a in params]
     sql=' FROM ('+' UNION ALL '.join(s for s,_ in sources)+')'
-    kind=value(query,'kind');q=value(query,'q')[:120].strip()
+    kind=value(query,'kind');q=r.search_value(query,'q',120)
     clauses=[]
     if kind in BOOKMARKS:
         clauses.append('kind=?');args.append(kind)

@@ -57,11 +57,12 @@ def wiki_shell(ctx,db,repo,body,title='Wiki'):
     if role in ('owner','contributor'):
         left+=v.panel('Документация',f'<a class="button primary" href="{wiki_path(repo)}/new">Новая страница</a>')
     right=v.panel('Репозиторий',f'<a href="{path}">{v.e(repo["username"])}/{v.e(repo["name"])}</a><p class="muted">История Wiki хранится отдельно от Git. Видимость наследуется от проекта.</p>'+bookmark_button(ctx,db,'repo',repo['id']))
+    right+=v.panel('Research Workspace',f'<a class="list-link" href="{v.url("/research",tab="search",repo=repo["id"],scope="accessible" if ctx.user else "public")}">Материалы репозитория</a>')
     return v.layout(ctx,title,f'<div class="panel wiki-heading"><div class="eyebrow">DARCKHUB / REPOSITORY WIKI</div><h1>{v.e(repo["username"])}/{v.e(repo["name"])}</h1><div class="repo-tabs">{tabs}</div></div><div class="workspace explore-grid research-grid"><aside>{left}</aside><section class="panel research-panel">{body}</section><aside>{right}</aside></div>','repos')
 
 
 def wiki_index(ctx,db,repo,query,sha):
-    q=w.value(query,'q')[:120].strip();rows=w.wiki_rows(db,repo,q)
+    q=r.search_value(query,'q',120);rows=w.wiki_rows(db,repo,q)
     base=wiki_path(repo)
     body='<h1>Wiki</h1><p class="muted">Руководства, архитектура и документация проекта.</p>'
     body+=f'<form method="get" class="filters" action="{base}">{v.form_input("Поиск по Wiki","q",kind="search",value=q,attrs="maxlength=120")}<button>Найти</button></form><p class="muted">{len(rows)} результатов</p>'

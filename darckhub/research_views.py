@@ -6,6 +6,7 @@ from .collab_views import form
 
 TABS={
     'catalog':('Каталог исследований','file'),
+    'search':('Поиск по Workspace','search'),
     'accessible':('Доступные материалы','lock'),
     'mine':('Мои исследования','repo'),
     'drafts':('Черновики','file'),
@@ -33,8 +34,8 @@ def options(values,selected='',empty=None):
 def shell(ctx,tab,body,title=None,count=None):
     nav=''.join(f'<a class="list-link {"selected" if key==tab else ""}" href="{v.url("/research",tab=key)}"'
                 f'{" aria-current=page" if key==tab else ""}>{v.icon(icon)} {v.e(label)}</a>'
-                for key,(label,icon) in TABS.items() if ctx.user or key in ('catalog','snippets'))
-    left=v.panel('Research Hub',nav)
+                for key,(label,icon) in TABS.items() if ctx.user or key in ('catalog','search','snippets'))
+    left=v.panel('Research Workspace','<nav class="research-nav" aria-label="Разделы Research Workspace">'+nav+'</nav>','research-navigation')
     if ctx.user and ctx.user['admin']:
         left+=v.panel('Модерация','<a class="list-link" href="/research/moderation">Модерация исследований</a>')
     if ctx.user:
@@ -46,17 +47,18 @@ def shell(ctx,tab,body,title=None,count=None):
         right+=v.panel('Результаты','<div class="research-counter"><strong>'+str(count)+'</strong><span>В текущей выдаче</span></div><p class="muted">Счётчик учитывает фильтры и область доступа.</p>')
     cats=''.join(f'<a class="list-link" href="{v.url("/research",tab="catalog",category=key)}">{v.e(label)}</a>' for key,label in r.CATEGORIES.items())
     right+=v.panel('Категории',cats)
-    right+=v.panel('Этап разработки','<span class="tag">v0.5.0 · Research Hub</span><p class="muted">Каталог, публикации, Wiki, Snippets, заметки, источники и рецензирование готовы. Далее — поиск и интеграция.</p>')
+    right+=v.panel('Работа с материалами','<a class="list-link" href="/research?tab=search">'+v.icon('search')+' Поиск по всем разделам</a><p class="muted">Поиск учитывает текущие права. Для личных материалов выберите доступную область.</p><a class="list-link" href="/docs">Документация</a>')
     content=f'<div class="workspace explore-grid research-grid"><aside>{left}</aside><section class="panel research-panel"><div class="eyebrow">DARCKHUB / RESEARCH WORKSPACE</div>{body}</section><aside>{right}</aside></div>'
     return v.layout(ctx,title or TABS.get(tab,('Исследования',))[0],content,'research')
 
 
 def filter_form(tab,opts):
     return f'''<form class="filters research-filters" method="get" action="/research"><input type="hidden" name="tab" value="{v.e(tab)}">
-        <label class="filter-search">Поиск<input type="search" name="q" value="{v.e(opts["q"])}" maxlength="120" placeholder="Название, аннотация, автор"></label>
+        <label class="filter-search">Поиск<input type="search" name="q" value="{v.e(opts["q"])}" maxlength="120" placeholder="Название, текст, автор, тег"></label>
         <label>Категория<select name="category">{options(r.CATEGORIES,opts["category"],"Все категории")}</select></label>
         <label>Тип материала<select name="kind">{options(r.KINDS,opts["kind"],"Все типы")}</select></label>
         {v.form_input("Автор (псевдоним)","author",value=opts["author"],attrs="maxlength=32")}
+        {v.form_input("Тег","tag",value=opts["tag"],attrs="maxlength=32")}
         {v.form_input("Дата с","from",kind="date",value=opts["from"])}
         {v.form_input("Дата по","to",kind="date",value=opts["to"])}
         <label>Сортировка<select name="sort">{options({"recent":"Сначала новые","oldest":"Сначала старые","title":"По названию"},opts["sort"])}</select></label>

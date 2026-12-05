@@ -126,3 +126,57 @@
 .research-report summary { cursor:pointer; color:var(--muted); }
 .research-preview>.markdown-body { min-width:0; }
 .research-panel .research-card+.research-card { margin-top:10px; }
+
+/* E · Общая навигация и локальный поиск. Crimson / Code Nexus. */
+.global-search { min-width:0; }
+.global-search input { min-width:0; flex:1; }
+.global-search .search-submit { min-height:32px; width:34px; padding:5px; background:transparent; border-color:transparent; }
+.research-grid > *,.research-grid > aside > * { min-width:0; }
+.research-navigation .research-nav { display:grid; gap:3px; }
+.research-navigation .list-link { border-radius:5px; min-height:38px; justify-content:flex-start; gap:9px; }
+.research-navigation .list-link[aria-current=page] { box-shadow:inset 3px 0 var(--crimson); color:var(--text); background:var(--raised); }
+.research-hero { padding:18px 16px; margin:4px 0 16px; border:1px solid var(--border); border-left:3px solid var(--crimson); border-radius:var(--radius); background:var(--raised); }
+.research-hero h1 { margin:5px 0 8px; }
+.research-hero p { margin:0; }
+.search-workspace-form { display:grid; gap:16px; margin-bottom:22px; }
+.search-main-label { display:grid; gap:7px; }
+.search-input-row { border:1px solid var(--border); min-width:0; display:flex; align-items:center; gap:8px; padding:6px; border-radius:var(--radius); background:var(--canvas); }
+.search-input-row > .icon { flex:0 0 20px; margin-left:6px; color:var(--muted); }
+.search-input-row input { flex:1; min-width:0; width:100%; border-color:transparent; background:transparent; }
+.search-input-row button { flex-shrink:0; min-height:40px; }
+.search-filter-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
+.search-filter-grid label,.search-filter-grid select,.search-filter-grid input { min-width:0; max-width:100%; }
+.search-advanced { padding:12px; border:1px solid var(--border); border-radius:var(--radius); background:var(--raised); }
+.search-advanced summary { cursor:pointer; font-weight:600; }
+.search-advanced[open] summary { margin-bottom:12px; }
+.search-advanced p { font-size:12px; margin:10px 0 0; }
+.search-result-heading { display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; padding-top:14px; border-top:1px solid var(--border); }
+.search-result-heading h2 { margin:0; }
+.search-facets { display:flex; flex-wrap:wrap; gap:6px; margin-top:10px; }
+.search-results { gap:8px; }
+.search-result { display:flex; gap:12px; padding:15px; }
+.search-result-icon { width:36px; height:36px; flex:0 0 36px; display:grid; place-items:center; border:1px solid var(--border); border-radius:6px; color:var(--hover); background:var(--canvas); }
+.search-result-content { flex:1; min-width:0; overflow-wrap:anywhere; }
+.search-result .research-tags { margin:0 0 6px; }
+.search-result h3 { margin:6px 0; }
+.search-tag { color:var(--hover); }
+.search-empty { padding:32px 12px; }
+.search-empty .icon { width:30px; height:30px; color:var(--muted); }
+.research-panel :focus-visible,.research-navigation :focus-visible,.global-search :focus-visible { outline:2px solid #ff9aaf; outline-offset:3px; }
+.research-panel .tag { white-space:normal; overflow-wrap:anywhere; }
+@media(max-width:980px) {
+  .research-navigation .research-nav { grid-template-columns:1fr; }
+}
+@media(max-width:640px) {
+  .research-grid > aside:first-child { grid-template-columns:minmax(0,1fr); gap:8px; }
+  .research-navigation .research-nav { grid-template-columns:repeat(2,minmax(0,1fr)); gap:5px; }
+  .research-navigation .list-link { min-height:42px; white-space:normal; font-size:12px; }
+  .research-grid > aside:first-child > .panel:not(.research-navigation) { padding:10px; }
+  .search-filter-grid { grid-template-columns:minmax(0,1fr); }
+  .search-result { padding:11px; gap:9px; }
+  .search-result-icon { width:28px; height:28px; flex-basis:28px; }
+  .research-hero { padding:12px; }
+}
+@media(prefers-reduced-motion:reduce) {
+  *,*::before,*::after { scroll-behavior:auto!important; transition:none!important; animation:none!important; }
+}

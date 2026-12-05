@@ -10,12 +10,13 @@ from http.cookies import SimpleCookie, CookieError
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode
 
-from . import views as v
+from . import __version__, views as v
 from . import git_http, collaboration as c, collab_views as cv
 from . import community as community, community_views as community_ui
 from . import research as research, research_views as research_ui
 from . import workspace as ws, workspace_views as workspace_ui
 from . import research_extras as rx, research_feedback as feedback, research_extra_views as extras_ui
+from . import research_search_views as search_ui
 from .access import role_for, can_view, can_write_ref, can_issue_token
 from .gitstore import GitStore, GitError
 from .security import (TOKEN, USERNAME, REPONAME, SESSION_SECONDS, digest, token,
@@ -552,8 +553,10 @@ class Application:
             tab=first(query,'tab','catalog')
             if tab not in research_ui.TABS:
                 raise HTTPError('404 Not Found','Раздел не найден')
-            if tab not in ('catalog','snippets') and not ctx.user:
+            if tab not in ('catalog','search','snippets') and not ctx.user:
                 return Response.redirect('/login')
+            if tab=='search':
+                return search_ui.page(ctx,db,query)
             if tab=='notes':
                 return workspace_ui.personal_notes(ctx,db,query)
             if tab=='snippets':
@@ -709,10 +712,10 @@ class Application:
                 return Response.redirect('/admin')
         if method=='GET':
             pages={
-                '/docs':('Документация','<h2>Начало работы</h2><ol><li>Создайте аккаунт и сохраните резервный код.</li><li>Создайте публичный либо приватный репозиторий.</li><li>Через редактор добавляйте текстовые файлы и коммиты.</li></ol><h2>Community v0.4.0</h2><p>Ветки, теги и сравнение доступны в репозитории. Clone, push и pull выполняются через локальный Smart HTTP; приватное чтение и запись требуют токен с нужными правами. Владелец может предоставить роль читателя или участника; слияние в основную ветку выполняет владелец. Issues, Merge Requests и публичные форки доступны в локальной версии.</p><h2>Сообщество</h2><p>Открывайте общие обсуждения, подписывайтесь на разработчиков и создавайте организации с командами. Приглашения подтверждает получатель. Членство в организации не даёт прав Git; приватные проекты не попадают в ленту.</p><h2>Research Workspace (в разработке)</h2><p>Каталог исследований, фильтры и личные карточки черновиков доступны в <a href="/research">Research Hub</a>. Публикация и история редакций будут добавлены на этапе 03.</p>',''),
+                '/docs':('Документация','<h2>Начало работы</h2><ol><li>Создайте аккаунт и сохраните резервный код.</li><li>Создайте публичный либо приватный репозиторий.</li><li>Через редактор добавляйте текстовые файлы и коммиты.</li></ol><h2>Community v0.4.0</h2><p>Ветки, теги и сравнение доступны в репозитории. Clone, push и pull выполняются через локальный Smart HTTP; приватное чтение и запись требуют токен с нужными правами. Владелец может предоставить роль читателя или участника; слияние в основную ветку выполняет владелец. Issues, Merge Requests и публичные форки доступны в локальной версии.</p><h2>Сообщество</h2><p>Открывайте общие обсуждения, подписывайтесь на разработчиков и создавайте организации с командами. Приглашения подтверждает получатель. Членство в организации не даёт прав Git; приватные проекты не попадают в ленту.</p><h2>Research Workspace</h2><p>В <a href="/research">каталоге исследований</a> доступны черновики, публикации, ревизии и обсуждения. Wiki находится в репозиториях, Snippets и заметки — в Research Workspace. <a href="/research?tab=search">Общий поиск</a> учитывает текущие права; личные материалы включаются только в доступной области. Паспорт эксперимента, источники и Git-артефакты входят в опубликованную ревизию. Экспорт и история не обходят права доступа.</p>',''),
                 '/privacy':('Приватность','<p>Сервис не требует email или телефон, не использует внешние шрифты или аналитику. Пароли хешируются scrypt; сессии и резервные коды хранятся в виде хешей.</p><p>Приватное хранилище контролируется владельцем сервера; это не сквозное шифрование. Псевдоним не гарантирует анонимность. Git-коммиты содержат имя автора и время.</p><p>Списки подписок доступны только владельцам; состав организаций доступен их участникам. Приватные организации не отображаются в публичном каталоге. Этот релиз предназначен только для локальных испытаний.</p>',''),
                 '/guidelines':('Правила площадки','<p>DarckHub поддерживает техническое творчество и добросовестные исследования. Тематика проекта сама по себе не является причиной ограничения доступа.</p><p>Запрещены атаки на пользователей, публикация украденных личных данных, эксплуатация людей и заведомо незаконная деятельность. Жалобы рассматриваются индивидуально, решения фиксируются с причиной.</p>',''),
-                '/status':('Статус','<p><i class="status-dot"></i>Локальный процесс работает.</p><p>Версия: v0.5.0-dev Research Workspace (этапы 01–02). Публичный onion-сервис ещё не запущен. Здесь нет внешнего мониторинга.</p>','')}
+                '/status':('Статус',f'<p><i class="status-dot"></i>Локальный процесс работает.</p><p>Версия: v{__version__} Research Workspace. Кандидат в релиз; без публичного развёртывания. Здесь нет внешнего мониторинга.</p>','')}
             if path in pages:
                 return v.information(ctx,*pages[path])
         raise HTTPError('404 Not Found','Страница не найдена')

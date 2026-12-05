@@ -80,10 +80,18 @@ def date_bound(raw,end=False):
         fail('Некорректная дата')
 
 
+def search_value(query,key,limit):
+    raw=value(query,key)
+    if len(raw)>limit or any(ord(ch)<32 or ord(ch)==127 for ch in raw):
+        fail('Некорректный или слишком длинный параметр поиска')
+    return raw.strip()
+
+
 def filters(query):
     data = {
-        'q':value(query,'q')[:120].strip(), 'category':value(query,'category'),
-        'kind':value(query,'kind'), 'author':value(query,'author')[:32].strip().lower(),
+        'q':search_value(query,'q',120), 'category':value(query,'category'),
+        'kind':value(query,'kind'), 'author':search_value(query,'author',32).lower(),
+        'tag':search_value(query,'tag',32).casefold(),
         'from':value(query,'from'), 'to':value(query,'to'), 'sort':value(query,'sort','recent'),
     }
     if data['category'] not in CATEGORIES: data['category']=''
@@ -121,10 +129,14 @@ def listing(db,ctx,tab,query):
             clauses.append('p.author_id=?');params.append(user_id)
         elif tab=='bookmarks':
             clauses.extend(("p.state='published'","EXISTS(SELECT 1 FROM research_bookmarks b WHERE b.publication_id=p.id AND b.owner_id=?)"));params.append(user_id)
+    tag_select=('SELECT 1 FROM research_draft_tags t WHERE t.publication_id=p.id' if draft else
+                'SELECT 1 FROM research_revision_tags t WHERE t.publication_id=p.id AND t.revision=p.published_revision')
     if opts['q']:
         match=opts['q'].casefold()
-        clauses.append("(instr(dh_casefold(v.title),?)>0 OR instr(dh_casefold(v.abstract),?)>0 OR instr(dh_casefold(u.username),?)>0)")
-        params.extend([match]*3)
+        clauses.append("(instr(dh_casefold(v.title),?)>0 OR instr(dh_casefold(v.abstract),?)>0 OR instr(dh_casefold(u.username),?)>0 OR instr(dh_casefold(v.body),?)>0 OR EXISTS("+tag_select+" AND instr(t.tag,?)>0))")
+        params.extend([match]*5)
+    if opts['tag']:
+        clauses.append('EXISTS('+tag_select+' AND t.tag=?)');params.append(opts['tag'])
     if opts['category']: clauses.append('v.category=?');params.append(opts['category'])
     if opts['kind']: clauses.append('v.kind=?');params.append(opts['kind'])
     if opts['author']: clauses.append('u.username=?');params.append(opts['author'])

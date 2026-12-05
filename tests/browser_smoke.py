@@ -355,7 +355,42 @@ def main():
                         page.goto(url)
                         assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
                         page.screenshot(path=str(output/('research-'+name+'-mobile.png')),full_page=True)
+                    # E: общий поиск, права, переходы и мобильная выдача.
+                    page.set_viewport_size({'width':1440,'height':900})
+                    page.goto(base+'/research?tab=search')
+                    search_form=page.locator('.search-workspace-form')
+                    search_form.locator('select[name=scope]').select_option('accessible')
+                    search_form.locator('select[name=kind]').select_option('snippet')
+                    search_form.locator('input[name=q]').fill('Личный C-фрагмент')
+                    search_form.get_by_role('button',name='Найти',exact=True).click()
+                    assert page.locator('.search-result').count()==1
+                    assert page.locator('.search-result').get_by_role('link',name='Личный C-фрагмент').is_visible()
+                    page.screenshot(path=str(output/'research-search.png'),full_page=True)
+                    isolated=browser.new_context(java_script_enabled=False)
+                    outsider=isolated.new_page()
+                    outsider.goto(base+'/research?tab=search&kind=snippet&q=Личный')
+                    assert outsider.locator('.search-result').count()==0
+                    assert outsider.goto(base+'/research?tab=search&scope=accessible').status==403
+                    outsider.goto(base+'/research?tab=search&kind=publication&q=Обновлённый')
+                    assert outsider.locator('.search-result').count()==1
+                    isolated.close()
+                    page.goto(wiki_url)
+                    page.get_by_role('link',name='Материалы репозитория').click()
+                    assert page.locator('.search-result').get_by_role('link',name='Архитектура проекта').is_visible()
+                    page.goto(base+'/u/nullroot')
+                    page.get_by_role('link',name='Материалы автора').click()
+                    assert page.locator('.search-result').get_by_role('link',name='Личный C-фрагмент').is_visible()
+                    assert page.locator('.search-result').get_by_role('link',name='Личный эксперимент').is_visible()
                     page.set_viewport_size({'width':390,'height':844})
+                    assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
+                    page.screenshot(path=str(output/'research-search-mobile.png'),full_page=True)
+                    page.goto(base+'/research?tab=search')
+                    page.locator('.search-advanced summary').click()
+                    assert page.locator('.search-advanced').get_attribute('open') is not None
+                    assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
+                    page.locator('#workspace-query').focus()
+                    assert page.evaluate('document.activeElement.id')=='workspace-query'
+                    page.screenshot(path=str(output/'research-search-filters-mobile.png'),full_page=True)
 
                     page.goto(base+'/')
                     assert page.get_by_role('heading',name='Обзор репозиториев').is_visible()

@@ -64,6 +64,7 @@ def discussion_list(ctx,db,query):
 def discussion_detail(ctx,db,thread,query):
     path=f'/community/thread/{thread["id"]}';uid=ctx.user['id'] if ctx.user else None
     body=f'<a href="/community">← Все обсуждения</a><div class="heading-row discussion-heading"><h1>{v.e(thread["title"])}</h1>{badge(thread["state"])}</div><span class="tag">{c.CATEGORIES[thread["category"]]}</span><p class="muted">{author(thread["author"])} · {v.date(thread["created_at"])}</p><p class="discussion-text">{v.e(thread["body"])}</p>'
+    body+=f'<div class="actions"><a class="button quiet" href="{v.url("/research",tab="search",author=thread["author"])}">Исследования автора</a><a class="button quiet" href="/research?tab=search">Поиск по Workspace</a></div>'
     if uid==thread['author_id']:
         body+=form(ctx,path,'state','','Закрыть обсуждение' if thread['state']=='open' else 'Открыть снова',{'state':'closed' if thread['state']=='open' else 'open'})
     else: body+=report_form(ctx,path)

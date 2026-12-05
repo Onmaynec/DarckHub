@@ -415,7 +415,7 @@ class ReproducibilityMigrationTests(unittest.TestCase):
             app=Application(root)
             self.assertEqual(app.git.head(sid),head)
             with app.storage.connect() as db:
-                self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0],3)
+                self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0],research_schema.SCHEMA_VERSION)
                 self.assertEqual(db.execute('SELECT title FROM research_sources').fetchone()[0],'Retained source')
                 self.assertEqual(tuple(db.execute('SELECT commit_oid,sha256 FROM research_git_links').fetchone()),(head,''))
                 self.assertEqual(db.execute('SELECT body FROM research_comments').fetchone()[0],'Retained comment')

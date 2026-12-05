@@ -47,7 +47,7 @@ WSGI → маршруты и проверки доступа → SQLite (мет�
 
 При запуске создаются добавочные таблицы `git_tokens`, `repo_members`, `forks`, `issues`, `issue_comments`, `merge_requests`, `merge_comments` и индексы без изменения существующих строк. В v0.4.0 добавляются `follows`, `community_threads`, `community_comments`, `organizations`, `org_members`, `org_invites`, `org_teams`, `org_team_members`, `org_projects`, `community_reports`, `community_moderation`. Перед обновлением остановите сервер и сохраните каталог данных.
 
-## Research Workspace (ветка v0.5.0-rc.1)
+## Research Workspace (ветка v0.5.0)
 
 Теперь `storage.py` управляет добавочной версией SQLite через транзакцию
 `BEGIN IMMEDIATE`. Новые модули: `research_schema.py` (схема),

@@ -1,4 +1,4 @@
-# Markdown & Code Engine — DarckHub v0.5.0-rc.1
+# Markdown & Code Engine — DarckHub v0.5.0
 
 Это ограниченный, предсказуемый формат для инженерных статей и технических
 отчётов. Не полная реализация CommonMark или GitHub Flavored Markdown.

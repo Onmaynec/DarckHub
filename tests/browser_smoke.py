@@ -434,6 +434,35 @@ def main():
                     assert page.get_by_role('heading',name='Обзор репозиториев').is_visible()
                     page.goto(base+'/settings/security')
                     assert page.get_by_text('Осталось резервных кодов: 7').is_visible()
+                    # v0.7.0: личный каталог, темы и фильтры без JavaScript.
+                    page.set_viewport_size({'width':1440,'height':900})
+                    page.goto(base+'/repo/nullroot/network-lab/labels')
+                    page.locator('input[name=topics]').fill('документация, testing')
+                    page.get_by_role('button',name='Сохранить темы').click()
+                    assert page.get_by_role('status').get_by_text('Темы сохранены.').is_visible()
+                    page.screenshot(path=str(output/'discovery-topics.png'),full_page=True)
+                    page.get_by_role('link',name='К моим проектам').click()
+                    assert page.get_by_role('heading',name='Мои и доступные репозитории').is_visible()
+                    assert page.locator('.topic-chip').filter(has_text='testing').is_visible()
+                    page.screenshot(path=str(output/'discovery-ru.png'),full_page=True)
+                    page.locator('.locale-switch').get_by_role('link',name='EN').click()
+                    assert page.get_by_role('heading',name='My repositories',exact=True).is_visible()
+                    assert page.locator('html').get_attribute('lang')=='en'
+                    filters=page.locator('.discovery-filters')
+                    filters.locator('input[name=q]').fill('ДОКУМЕНТАЦИЯ')
+                    filters.locator('select[name=role]').select_option('owner')
+                    filters.locator('select[name=visibility]').select_option('public')
+                    filters.get_by_role('button',name='Search',exact=True).click()
+                    assert page.locator('.discovery-catalog .repo-row').count()==1
+                    assert page.locator('.discovery-catalog .repo-row a[href="/repo/nullroot/network-lab"]').is_visible()
+                    page.screenshot(path=str(output/'discovery-en.png'),full_page=True)
+                    page.set_viewport_size({'width':390,'height':844})
+                    assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
+                    page.screenshot(path=str(output/'discovery-mobile.png'),full_page=True)
+                    guest.goto(base+'/mine')
+                    assert '/login' in guest.url
+                    guest.goto(base+'/')
+                    assert guest.locator('.topic-chip').count()==0
                     browser.close()
             finally:
                 server.shutdown();worker.join(timeout=5)

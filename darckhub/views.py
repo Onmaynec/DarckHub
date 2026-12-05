@@ -52,26 +52,33 @@ def icon(name):
     return f'<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">{ICONS[name]}</svg>'
 
 
-def layout(ctx, title, body, active=""):
+def layout(ctx, title, body, active="", *, locale="ru"):
     user = ctx.user
+    t = lambda ru,en: en if locale=="en" else ru
+    nav_items = [("explore", "/", t("Обзор","Explore")), ("repos", "/?sort=updated", t("Репозитории","Repositories")),
+                 ("research", "/research", t("Исследования","Research")), ("community", "/community", t("Сообщество","Community"))]
+    if active=="mine":
+        nav_items.insert(1,("mine", "/mine?ui="+locale, t("Мои проекты","My projects")))
     nav = "".join(f'<a {"aria-current=page" if active == key else ""} href="{href}">{label}</a>'
-                  for key, href, label in [("explore", "/", "Обзор"), ("repos", "/?sort=updated", "Репозитории"),
-                                           ("research", "/research", "Исследования"), ("community", "/community", "Сообщество")])
+                  for key, href, label in nav_items)
     if user:
-        admin = '<a class="button quiet" href="/admin">Админ</a>' if user["admin"] else ""
+        admin = f'<a class="button quiet" href="/admin">{t("Админ","Admin")}</a>' if user["admin"] else ""
         account = (f'{admin}<a class="button quiet" href="/u/{e(user["username"])}">{icon("user")} {e(user["username"])}</a>'
-                   f'<a class="button quiet" href="/settings/security" aria-label="Безопасность аккаунта">{icon("lock")} Безопасность</a>'
-                   f'<a class="button primary" href="/new">{icon("plus")} Репозиторий</a>'
-                   f'<form class="inline" method="post" action="/logout">{csrf(ctx)}<button class="quiet" type="submit">Выйти</button></form>')
+                   f'<a class="button quiet" href="/settings/security" aria-label="{t("Безопасность аккаунта","Account security")}">{icon("lock")} {t("Безопасность","Security")}</a>'
+                   f'<a class="button primary" href="/new">{icon("plus")} {t("Репозиторий","Repository")}</a>'
+                   f'<form class="inline" method="post" action="/logout">{csrf(ctx)}<button class="quiet" type="submit">{t("Выйти","Sign out")}</button></form>')
     else:
-        account = '<a class="button quiet" href="/login">Войти</a><a class="button primary" href="/register">Регистрация</a>'
-    search_form=(f'<form class="global-search" method="get" action="/research"><input type="hidden" name="tab" value="search"><input name="q" type="search" maxlength="120" aria-label="Поиск по Workspace" placeholder="Поиск по Workspace…"><button class="search-submit" type="submit" aria-label="Найти по Workspace">{icon("search")}</button></form>'
-                 if active=="research" else
-                 f'<form class="global-search" method="get" action="/"><input name="q" type="search" maxlength="120" aria-label="Поиск репозиториев" placeholder="Поиск репозиториев…"><button class="search-submit" type="submit" aria-label="Найти репозиторий">{icon("search")}</button></form>')
-    return f'''<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark"><meta name="description" content="DarckHub — независимая платформа разработки"><title>{e(title)} — DarckHub</title><link rel="icon" href="/static/favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="/static/style.css"></head><body>
-<a class="skip" href="#content">Перейти к содержимому</a><header class="topbar"><a class="brand" href="/" aria-label="DarckHub, главная"><img src="/static/logo.webp" alt="DarckHub"></a><nav aria-label="Основная навигация">{nav}</nav>{search_form}<div class="account">{account}</div></header>
-<div class="statusbar"><span><i class="status-dot"></i>Локальный режим</span><span class="status-detail">Code hosting / Research / Community</span><span class="version">DarckHub v{__version__} · Privacy & Security</span></div>
-<main id="content" class="content">{body}</main><footer><a class="footer-brand" href="/"><img alt="" src="/static/favicon.svg">DarckHub</a><span>Независимая платформа разработки</span><div class="footer-links"><a href="/docs">Документация</a><a href="/privacy">Приватность</a><a href="/guidelines">Правила</a><a href="/status">Статус</a></div></footer></body></html>'''
+        account = f'<a class="button quiet" href="/login">{t("Войти","Sign in")}</a><a class="button primary" href="/register">{t("Регистрация","Register")}</a>'
+    if active=="research":
+        search_form=f'<form class="global-search" method="get" action="/research"><input type="hidden" name="tab" value="search"><input name="q" type="search" maxlength="120" aria-label="Поиск по Workspace" placeholder="Поиск по Workspace…"><button class="search-submit" type="submit" aria-label="Найти по Workspace">{icon("search")}</button></form>'
+    elif active=="mine":
+        search_form=f'<form class="global-search" method="get" action="/mine"><input type="hidden" name="ui" value="{locale}"><input name="q" type="search" maxlength="120" aria-label="{t("Поиск по моим проектам","Search my projects")}" placeholder="{t("Мои проекты…","My projects…")}"><button class="search-submit" type="submit" aria-label="{t("Найти проект","Find project")}">{icon("search")}</button></form>'
+    else:
+        search_form=f'<form class="global-search" method="get" action="/"><input name="q" type="search" maxlength="120" aria-label="Поиск репозиториев" placeholder="Поиск репозиториев…"><button class="search-submit" type="submit" aria-label="Найти репозиторий">{icon("search")}</button></form>'
+    return f'''<!doctype html><html lang="{locale}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark"><meta name="description" content="{t("DarckHub — независимая платформа разработки","DarckHub — independent development platform")}"><title>{e(title)} — DarckHub</title><link rel="icon" href="/static/favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="/static/style.css"></head><body>
+<a class="skip" href="#content">{t("Перейти к содержимому","Skip to content")}</a><header class="topbar"><a class="brand" href="/" aria-label="{t("DarckHub, главная","DarckHub, home")}"><img src="/static/logo.webp" alt="DarckHub"></a><nav aria-label="{t("Основная навигация","Main navigation")}">{nav}</nav>{search_form}<div class="account">{account}</div></header>
+<div class="statusbar"><span><i class="status-dot"></i>{t("Локальный режим","Local mode")}</span><span class="status-detail">Code hosting / Research / Community</span><span class="version">DarckHub v{__version__} · Discovery</span></div>
+<main id="content" class="content">{body}</main><footer><a class="footer-brand" href="/"><img alt="" src="/static/favicon.svg">DarckHub</a><span>{t("Независимая платформа разработки","Independent development platform")}</span><div class="footer-links"><a href="/docs">{t("Документация","Documentation")}</a><a href="/privacy">{t("Приватность","Privacy")}</a><a href="/guidelines">{t("Правила","Guidelines")}</a><a href="/status">{t("Статус","Status")}</a></div></footer></body></html>'''
 
 
 def form_input(label, name, kind="text", value="", attrs=""):
@@ -204,6 +211,8 @@ def repository(ctx, repo, files, filename, content, history, starred=False, tab=
         edit = f'<a class="button quiet" href="{url(path+"/edit",file=filename,ref=ref)}">Редактировать</a>' if writable and filename and not error else ''
         body = f'<div class="filebar"><span>{icon("file")} {e(filename or "Файл")}</span>{edit}</div>{error_box(error)}<div class="code-view" tabindex="0" aria-label="Содержимое файла">{code_rows or "<p class=muted>Файл пуст.</p>"}</div>'
     right = panel("О репозитории", f'<p>{e(repo["description"] or "Без описания")}</p><span class="tag">{e(repo["language"])}</span><div class="info-list"><span>{icon("user")} <a href="/u/{e(repo["username"])}">{e(repo["username"])}</a></span><span>{icon("clock")} {date(repo["updated_at"])}</span><span>{icon("file")} {len(files)} файлов</span><span>{icon("branch")} {sum(r.startswith("refs/heads/") for r in refs)} веток · {sum(r.startswith("refs/tags/") for r in refs)} тегов</span></div>')
+    if role and not repo['hidden']:
+        right += panel("Личные темы",f'<p class="muted">Только для вашего аккаунта.</p><a class="list-link" href="{path}/labels">{icon("repo")} Управлять темами</a>')
     if bookmark_html:
         right += panel('Коллекция',bookmark_html)
     if fork_parent:

@@ -427,7 +427,7 @@ class ResearchMigrationTests(unittest.TestCase):
 
     def snapshot(self,path):
         with closing(sqlite3.connect(path/'darckhub.sqlite3')) as db, db:
-            tables=[x[0] for x in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'research_%' AND name NOT LIKE 'account_%' ORDER BY name")]
+            tables=[x[0] for x in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'research_%' AND name NOT LIKE 'account_%' AND name<>'personal_repo_topics' ORDER BY name")]
             return {name:db.execute(f'SELECT * FROM "{name}" ORDER BY rowid').fetchall() for name in tables}
 
     def test_real_v04_migration_restart_restore(self):
@@ -444,6 +444,7 @@ class ResearchMigrationTests(unittest.TestCase):
                 self.assertFalse(db.execute('PRAGMA foreign_key_check').fetchall())
                 tables={x[0] for x in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 self.assertTrue(research_schema.TABLES.issubset(tables))
+                self.assertEqual(db.execute('SELECT count(*) FROM personal_repo_topics').fetchone()[0],0)
             Application(root)
             self.assertEqual(self.snapshot(root),before)
             restored=Path(d)/'restored';shutil.copytree(backup,restored)

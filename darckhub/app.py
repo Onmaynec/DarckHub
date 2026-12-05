@@ -18,6 +18,7 @@ from . import workspace as ws, workspace_views as workspace_ui
 from . import research_extras as rx, research_feedback as feedback, research_extra_views as extras_ui
 from . import research_search_views as search_ui
 from . import account_security as sec, account_views as security_ui
+from . import discovery, discovery_views as discovery_ui
 from .access import role_for, can_view, can_write_ref, can_issue_token
 from .gitstore import GitStore, GitError
 from .security import (TOKEN, USERNAME, REPONAME, SESSION_SECONDS, digest, token,
@@ -319,7 +320,30 @@ class Application:
                         return self.text_download(row['body'],f'wiki-{row["id"]}-r{row["revision"]}.md')
         raise HTTPError('404 Not Found','Страница не найдена')
 
+    def personal_topics(self,ctx,db,method,parts,query,form):
+        if not ctx.user:
+            return Response.redirect('/login')
+        db.execute('BEGIN IMMEDIATE' if method=='POST' else 'BEGIN')
+        repo=self.repo(ctx,db,parts[2],parts[3])
+        uid=ctx.user['id']
+        if not discovery.permitted(db,repo,uid):
+            raise HTTPError('404 Not Found','Репозиторий не найден')
+        ui=discovery.locale(form if method=='POST' else query)
+        topics=discovery.topics_for(db,repo['id'],uid)
+        if method=='GET':
+            return discovery_ui.edit(ctx,repo,topics,ui,saved=first(query,'saved')=='1')
+        try:
+            updated=discovery.parse_topics(first(form,'topics'))
+        except ValueError:
+            return Response(discovery_ui.edit(ctx,repo,topics,ui,error=True),'400 Bad Request')
+        if not consume_attempt(db,'personal-topics:'+str(uid),60,600):
+            raise HTTPError('429 Too Many Requests','Повторите позже')
+        discovery.replace_topics(db,repo['id'],uid,updated)
+        return Response.redirect(v.repo_url(repo)+'/labels?'+urlencode({'ui':ui,'saved':'1'}))
+
     def repository_route(self,ctx,db,method,parts,query,form):
+        if len(parts)==5 and parts[4]=='labels':
+            return self.personal_topics(ctx,db,method,parts,query,form)
         if len(parts)>=4 and ((len(parts)>4 and parts[4] in ('wiki','snapshot')) or
                 (len(parts)==4 and method=='GET' and first(query,'tab')=='wiki')):
             return self.repository_workspace(ctx,db,method,parts,query,form)
@@ -769,7 +793,8 @@ class Application:
             return self.catalog(ctx,db,query)
         if path=='/mine' and method=='GET':
             if not ctx.user: return Response.redirect('/login')
-            return self.catalog(ctx,db,query,True)
+            db.execute('BEGIN')
+            return discovery_ui.catalog(ctx,discovery.listing(db,ctx.user['id'],query,LANGUAGES,REPO_SELECT))
         if path=='/new':
             if not ctx.user:
                 return Response.redirect('/login')
@@ -823,10 +848,10 @@ class Application:
                 return Response.redirect('/admin')
         if method=='GET':
             pages={
-                '/docs':('Документация','<h2>Начало работы</h2><ol><li>Создайте аккаунт и сохраните резервный код.</li><li>Создайте публичный либо приватный репозиторий.</li><li>Через редактор добавляйте текстовые файлы и коммиты.</li></ol><h2>Community v0.4.0</h2><p>Ветки, теги и сравнение доступны в репозитории. Clone, push и pull выполняются через локальный Smart HTTP; приватное чтение и запись требуют токен с нужными правами. Владелец может предоставить роль читателя или участника; слияние в основную ветку выполняет владелец. Issues, Merge Requests и публичные форки доступны в локальной версии.</p><h2>Сообщество</h2><p>Открывайте общие обсуждения, подписывайтесь на разработчиков и создавайте организации с командами. Приглашения подтверждает получатель. Членство в организации не даёт прав Git; приватные проекты не попадают в ленту.</p><h2>Research Workspace</h2><p>В <a href="/research">каталоге исследований</a> доступны черновики, публикации, ревизии и обсуждения. Wiki находится в репозиториях, Snippets и заметки — в Research Workspace. <a href="/research?tab=search">Общий поиск</a> учитывает текущие права; личные материалы включаются только в доступной области. Паспорт эксперимента, источники и Git-артефакты входят в опубликованную ревизию. Экспорт и история не обходят права доступа.</p><h2>Privacy &amp; Security</h2><p>В <a href="/settings/security">центре безопасности</a> доступны 2FA, резервные коды, смена пароля, отзыв сессий и Git-токенов. При включённой 2FA восстановление пароля также требует одноразовый либо резервный код 2FA.</p>',''),
-                '/privacy':('Приватность','<p>Сервис не требует email или телефон, не использует внешние шрифты или аналитику. Пароли хешируются scrypt; сессии и резервные коды хранятся в виде хешей. Секрет TOTP хранится в локальной базе и требует защиты резервной копии. Центр безопасности показывает ваши активные сессии, токены и последние действия защиты.</p><p>Приватное хранилище контролируется владельцем сервера; это не сквозное шифрование. Псевдоним не гарантирует анонимность. Git-коммиты содержат имя автора и время.</p><p>Списки подписок доступны только владельцам; состав организаций доступен их участникам. Приватные организации не отображаются в публичном каталоге. Этот релиз предназначен только для локальных испытаний.</p>',''),
+                '/docs':('Документация','<h2>Начало работы</h2><ol><li>Создайте аккаунт и сохраните резервный код.</li><li>Создайте публичный либо приватный репозиторий.</li><li>Через редактор добавляйте текстовые файлы и коммиты.</li></ol><h2>Community v0.4.0</h2><p>Ветки, теги и сравнение доступны в репозитории. Clone, push и pull выполняются через локальный Smart HTTP; приватное чтение и запись требуют токен с нужными правами. Владелец может предоставить роль читателя или участника; слияние в основную ветку выполняет владелец. Issues, Merge Requests и публичные форки доступны в локальной версии.</p><h2>Сообщество</h2><p>Открывайте общие обсуждения, подписывайтесь на разработчиков и создавайте организации с командами. Приглашения подтверждает получатель. Членство в организации не даёт прав Git; приватные проекты не попадают в ленту.</p><h2>Research Workspace</h2><p>В <a href="/research">каталоге исследований</a> доступны черновики, публикации, ревизии и обсуждения. Wiki находится в репозиториях, Snippets и заметки — в Research Workspace. <a href="/research?tab=search">Общий поиск</a> учитывает текущие права; личные материалы включаются только в доступной области. Паспорт эксперимента, источники и Git-артефакты входят в опубликованную ревизию. Экспорт и история не обходят права доступа.</p><h2>Privacy &amp; Security</h2><p>В <a href="/settings/security">центре безопасности</a> доступны 2FA, резервные коды, смена пароля, отзыв сессий и Git-токенов. При включённой 2FA восстановление пароля также требует одноразовый либо резервный код 2FA.</p><h2>Discovery</h2><p>В разделе <a href="/mine">Мои репозитории</a> доступны личные темы, Unicode-поиск, фильтры по роли и видимости и RU/EN для новых экранов. Темы видны только вашему аккаунту.</p>',''),
+                '/privacy':('Приватность','<p>Сервис не требует email или телефон, не использует внешние шрифты или аналитику. Пароли хешируются scrypt; сессии и резервные коды хранятся в виде хешей. Секрет TOTP хранится в локальной базе и требует защиты резервной копии. Центр безопасности показывает ваши активные сессии, токены и последние действия защиты.</p><p>Приватное хранилище контролируется владельцем сервера; это не сквозное шифрование. Псевдоним не гарантирует анонимность. Git-коммиты содержат имя автора и время.</p><p>Списки подписок доступны только владельцам; состав организаций доступен их участникам. Приватные организации не отображаются в публичном каталоге. Личные темы проектов доступны только аккаунту, создавшему их, пока у него есть доступ. Этот релиз предназначен только для локальных испытаний.</p>',''),
                 '/guidelines':('Правила площадки','<p>DarckHub поддерживает техническое творчество и добросовестные исследования. Тематика проекта сама по себе не является причиной ограничения доступа.</p><p>Запрещены атаки на пользователей, публикация украденных личных данных, эксплуатация людей и заведомо незаконная деятельность. Жалобы рассматриваются индивидуально, решения фиксируются с причиной.</p>',''),
-                '/status':('Статус',f'<p><i class="status-dot"></i>Локальный процесс работает.</p><p>Версия: v{__version__} Privacy & Security. Локальная версия; без публичного развёртывания. Здесь нет внешнего мониторинга.</p>','')}
+                '/status':('Статус',f'<p><i class="status-dot"></i>Локальный процесс работает.</p><p>Версия: v{__version__} Discovery. Локальная версия; без публичного развёртывания. Здесь нет внешнего мониторинга.</p>','')}
             if path in pages:
                 return v.information(ctx,*pages[path])
         raise HTTPError('404 Not Found','Страница не найдена')

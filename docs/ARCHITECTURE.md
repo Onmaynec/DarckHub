@@ -47,6 +47,21 @@ WSGI → маршруты и проверки доступа → SQLite (мет�
 
 При запуске создаются добавочные таблицы `git_tokens`, `repo_members`, `forks`, `issues`, `issue_comments`, `merge_requests`, `merge_comments` и индексы без изменения существующих строк. В v0.4.0 добавляются `follows`, `community_threads`, `community_comments`, `organizations`, `org_members`, `org_invites`, `org_teams`, `org_team_members`, `org_projects`, `community_reports`, `community_moderation`. Перед обновлением остановите сервер и сохраните каталог данных.
 
+## Research Workspace (ветка v0.5.0)
+
+Теперь `storage.py` управляет добавочной версией SQLite через транзакцию
+`BEGIN IMMEDIATE`. Новые модули: `research_schema.py` (схема),
+`research.py` (права, фильтры, доменные операции) и `research_views.py`
+(серверные представления), `markdown.py` (ограниченный, общий для предпросмотра и ревизий рендерер). CAS черновика и переход состояния атомарны, права проверяются в транзакции. Схема 1 не изменена на этапах 03–04. Этапы 05–07 вводят добавочную миграцию 2 и модули `workspace.py` / `workspace_views.py` для Wiki, Snippets, приватных заметок и единой коллекции. Wiki не меняет Git, история коммитов ведёт на достижимые полные SHA. [Архитектура Workspace](WORKSPACE-ARCHITECTURE.md). Этапы 08–09 добавляют миграцию 3 и модули research_extras, research_feedback, research_extra_views: атомарные метаданные снимка, текущая область Git-связей, обсуждения и публичная модерация. [Архитектура воспроизводимости](RESEARCH-REPRODUCIBILITY.md). Подробности: [Research Architecture](RESEARCH-ARCHITECTURE.md).
+
 ## План перехода
 
 Стабильная схема хранилища и разделение модулей позволяют отдельно мигрировать метаданные, сохраняя исходные bare Git-репозитории. Целевой план Rust/Axum + PostgreSQL будет проверен отдельно; текущий релиз сознательно не выдаётся за реализацию этого стека.
+
+
+Этапы 10–12: research_search.py строит параметризованный UNION ALL из
+четырёх типов текущих снимков, research_search_views.py отображает общие
+результаты. Каждый SELECT применяет собственный ACL, фильтры и область;
+групповые счётчики и LIMIT/OFFSET используют тот же источник. Расширенный
+поиск не добавляет таблиц, внешних сервисов или JavaScript.
+[Подробности поиска](RESEARCH-SEARCH.md).

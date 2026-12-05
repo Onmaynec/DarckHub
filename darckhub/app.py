@@ -1,5 +1,6 @@
 """Локальное приложение WSGI. Никаких внешних сервисов и JavaScript."""
 import hmac
+import json
 import re
 import sqlite3
 import time
@@ -9,9 +10,13 @@ from http.cookies import SimpleCookie, CookieError
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode
 
-from . import views as v
+from . import __version__, views as v
 from . import git_http, collaboration as c, collab_views as cv
 from . import community as community, community_views as community_ui
+from . import research as research, research_views as research_ui
+from . import workspace as ws, workspace_views as workspace_ui
+from . import research_extras as rx, research_feedback as feedback, research_extra_views as extras_ui
+from . import research_search_views as search_ui
 from .access import role_for, can_view, can_write_ref, can_issue_token
 from .gitstore import GitStore, GitError
 from .security import (TOKEN, USERNAME, REPONAME, SESSION_SECONDS, digest, token,
@@ -249,7 +254,68 @@ class Application:
             return Response(v.new_repo(ctx,"Git не смог создать репозиторий."),"500 Internal Server Error")
         return Response.redirect(f'/repo/{ctx.user["username"]}/{name}')
 
+    def repository_workspace(self,ctx,db,method,parts,query,form):
+        db.execute('BEGIN IMMEDIATE' if method=='POST' else 'BEGIN')
+        repo=self.repo(ctx,db,parts[2],parts[3])
+        base=v.repo_url(repo)
+        feature=parts[4] if len(parts)>4 else 'wiki'
+        rest=parts[5:]
+        if feature=='snapshot':
+            if method!='GET' or len(rest)!=1:
+                raise HTTPError('404 Not Found','Снимок не найден')
+            try:
+                sha=self.git.reachable_commit(repo['storage_id'],rest[0])
+                files=self.git.files_at(repo['storage_id'],sha)
+                filename=first(query,'file') if 'file' in query else None
+                content=self.git.read_at(repo['storage_id'],filename,sha) if filename is not None else ''
+            except GitError:
+                raise HTTPError('404 Not Found','Снимок или текстовый файл не найден')
+            return workspace_ui.snapshot(ctx,repo,sha,files,filename,content)
+        if not rest and method=='GET':
+            try:
+                sha=self.git.head(repo['storage_id'])
+            except GitError:
+                sha=None
+            return workspace_ui.wiki_index(ctx,db,repo,query,sha)
+        if rest==['new']:
+            ws.repository_edit(db,ctx,repo)
+            if method=='GET':
+                return workspace_ui.wiki_editor(ctx,db,repo)
+            slug=ws.wiki_create(db,ctx,repo,form)
+            return Response.redirect(base+'/wiki/'+slug)
+        if rest:
+            slug=rest[0]
+            trailing=rest[1:]
+            path=base+'/wiki/'+slug
+            if trailing==['edit']:
+                ws.repository_edit(db,ctx,repo)
+                if method=='GET':
+                    return workspace_ui.wiki_editor(ctx,db,repo,ws.wiki_detail(db,repo,slug))
+                ws.wiki_save(db,ctx,repo,slug,form)
+                return Response.redirect(path)
+            if method=='GET':
+                if not trailing:
+                    return workspace_ui.wiki_page(ctx,db,repo,ws.wiki_detail(db,repo,slug))
+                if trailing==['history']:
+                    body=workspace_ui.revision_history(path,*ws.wiki_history(db,repo,slug))
+                    return workspace_ui.wiki_shell(ctx,db,repo,body,'История Wiki')
+                if trailing==['compare']:
+                    a=ws.wiki_detail(db,repo,slug,c.identifier(first(query,'from')))
+                    b=ws.wiki_detail(db,repo,slug,c.identifier(first(query,'to')))
+                    body=workspace_ui.revision_compare(path,a,b,'body',[('title','Название')])
+                    return workspace_ui.wiki_shell(ctx,db,repo,body,'Сравнение Wiki')
+                if len(trailing) in (2,3) and trailing[0]=='revision':
+                    row=ws.wiki_detail(db,repo,slug,c.identifier(trailing[1]))
+                    if len(trailing)==2:
+                        return workspace_ui.wiki_page(ctx,db,repo,row)
+                    if trailing[2]=='download':
+                        return self.text_download(row['body'],f'wiki-{row["id"]}-r{row["revision"]}.md')
+        raise HTTPError('404 Not Found','Страница не найдена')
+
     def repository_route(self,ctx,db,method,parts,query,form):
+        if len(parts)>=4 and ((len(parts)>4 and parts[4] in ('wiki','snapshot')) or
+                (len(parts)==4 and method=='GET' and first(query,'tab')=='wiki')):
+            return self.repository_workspace(ctx,db,method,parts,query,form)
         if len(parts) not in (4,5):
             raise HTTPError("404 Not Found","Страница не найдена")
         repo=self.repo(ctx,db,parts[2],parts[3])
@@ -364,7 +430,7 @@ class Application:
         starred=bool(ctx.user and db.execute('SELECT 1 FROM stars WHERE user_id=? AND repo_id=?',(ctx.user['id'],repo['id'])).fetchone())
         collab_html=cv.render(ctx,db,self.git,repo,role,tab,query,refs) if tab in ('issues','merge','members') else ''
         fork_parent=db.execute("SELECT r.name,u.username FROM forks f JOIN repositories r ON r.id=f.parent_repo_id JOIN users u ON u.id=r.owner_id WHERE f.repo_id=? AND r.visibility='public' AND r.hidden=0",(repo['id'],)).fetchone()
-        return v.repository(ctx,repo,files,filename,content,self.git.history(sid,ref),starred,tab,error,refs=refs,ref=ref,compare=compare,tokens=tokens,role=role,collab_html=collab_html,fork_parent=fork_parent)
+        return v.repository(ctx,repo,files,filename,content,self.git.history(sid,ref),starred,tab,error,refs=refs,ref=ref,compare=compare,tokens=tokens,role=role,collab_html=collab_html,fork_parent=fork_parent,bookmark_html=workspace_ui.bookmark_button(ctx,db,"repo",repo["id"]))
 
     def community_route(self,ctx,db,method,path,query,form):
         if path=='/community' and method=='GET':
@@ -403,6 +469,183 @@ class Application:
                 return Response.redirect(community.org_action(db,ctx,org,role,parts[4],form))
         raise HTTPError('404 Not Found','Страница не найдена')
 
+    @staticmethod
+    def text_download(body,filename,mime='text/plain; charset=utf-8'):
+        return Response(body,mime=mime,headers=(('Content-Disposition',f'attachment; filename="{filename}"'),))
+
+    def snippet_route(self,ctx,db,method,parts,query,form):
+        if parts==['','research','snippet','new']:
+            if method=='GET':
+                return workspace_ui.snippet_editor(ctx,db) if ctx.user else Response.redirect('/login')
+            item=ws.snippet_create(db,ctx,form)
+            return Response.redirect(f'/research/snippet/{item}')
+        if len(parts)<4: raise HTTPError('404 Not Found','Фрагмент не найден')
+        item=c.identifier(parts[3]);path=f'/research/snippet/{item}'
+        trailing=parts[4:]
+        if trailing==['edit']:
+            if method=='GET':
+                row=ws.snippet_detail(db,ctx,item)
+                research.require_edit(db,ctx,row)
+                return workspace_ui.snippet_editor(ctx,db,row)
+            ws.snippet_save(db,ctx,item,form)
+            return Response.redirect(path)
+        if method=='GET':
+            if not trailing:
+                return workspace_ui.snippet_page(ctx,db,ws.snippet_detail(db,ctx,item))
+            if trailing==['history']:
+                body=workspace_ui.revision_history(path,*ws.snippet_history(db,ctx,item))
+                return research_ui.shell(ctx,'snippets',body,'История фрагмента')
+            if trailing==['compare']:
+                a=ws.snippet_detail(db,ctx,item,c.identifier(first(query,'from')))
+                b=ws.snippet_detail(db,ctx,item,c.identifier(first(query,'to')))
+                tags=(ws.snippet_tags(db,item,a['revision']),ws.snippet_tags(db,item,b['revision']))
+                body=workspace_ui.revision_compare(path,a,b,'code',[('title','Название'),('description','Описание'),('language','Язык')],tags)
+                return research_ui.shell(ctx,'snippets',body,'Сравнение фрагмента')
+            if len(trailing) in (2,3) and trailing[0]=='revision':
+                revision=c.identifier(trailing[1]);row=ws.snippet_detail(db,ctx,item,revision)
+                if len(trailing)==2: return workspace_ui.snippet_page(ctx,db,row)
+                if trailing[2]=='raw': return Response(row['code'],mime='text/plain; charset=utf-8')
+                if trailing[2]=='download':
+                    return self.text_download(row['code'],f'snippet-{item}-r{revision}.txt')
+        raise HTTPError('404 Not Found','Страница не найдена')
+
+    def note_route(self,ctx,db,method,parts,form):
+        if len(parts)==4 and parts[3]=='new':
+            if method=='GET':
+                return workspace_ui.note_editor(ctx,db) if ctx.user else Response.redirect('/login')
+            item=ws.note_create(db,ctx,form)
+            return Response.redirect(f'/research/note/{item}')
+        if len(parts)==4 and parts[3]=='folder' and method=='POST':
+            ws.folder_create(db,ctx,form)
+            return Response.redirect('/research?tab=notes')
+        if len(parts)<4: raise HTTPError('404 Not Found','Заметка не найдена')
+        item=c.identifier(parts[3]);path=f'/research/note/{item}'
+        trailing=parts[4:]
+        row=ws.note_detail(db,ctx,item)
+        if trailing==['edit']:
+            if method=='GET':
+                if row['archived']: raise HTTPError('409 Conflict','Сначала восстановите заметку из архива')
+                return workspace_ui.note_editor(ctx,db,row)
+            ws.note_save(db,ctx,item,form)
+            return Response.redirect(path)
+        if method=='POST' and trailing in (['archive'],['restore']):
+            ws.note_archive(db,ctx,item,form,1 if trailing==['archive'] else 0)
+            return Response.redirect(path)
+        if method=='GET':
+            if not trailing: return workspace_ui.note_page(ctx,db,row)
+            if trailing==['download']: return self.text_download(row['body'],f'note-{item}.md')
+            if trailing==['export']:
+                payload={key:row[key] for key in ('id','title','folder','body','archived','version','created_at','updated_at')}
+                payload['tags']=ws.note_tags(db,item)
+                return self.text_download(json.dumps(payload,ensure_ascii=False,indent=2),f'note-{item}.json','application/json; charset=utf-8')
+        raise HTTPError('404 Not Found','Страница не найдена')
+
+    def research_route(self,ctx,db,method,path,query,form):
+        # Проверки ACL, CAS и чтение/изменения образуют целостный снимок.
+        db.execute('BEGIN IMMEDIATE' if method=='POST' else 'BEGIN')
+        if path=='/research/moderation' and method=='GET':
+            return extras_ui.moderation(ctx,db,query)
+        if path in ('/research/moderation/hide','/research/moderation/resolve','/research/moderation/restore') and method=='POST':
+            action=path.rsplit('/',1)[1]
+            feedback.moderate(db,ctx,action,form)
+            return Response.redirect('/research/moderation?tab='+('hidden' if action=='hide' else 'audit'))
+        if path=='/research' and method=='GET':
+            tab=first(query,'tab','catalog')
+            if tab not in research_ui.TABS:
+                raise HTTPError('404 Not Found','Раздел не найден')
+            if tab not in ('catalog','search','snippets') and not ctx.user:
+                return Response.redirect('/login')
+            if tab=='search':
+                return search_ui.page(ctx,db,query)
+            if tab=='notes':
+                return workspace_ui.personal_notes(ctx,db,query)
+            if tab=='snippets':
+                return workspace_ui.snippet_listing(ctx,db,query)
+            if tab=='bookmarks':
+                return workspace_ui.collection(ctx,db,query)
+            return research_ui.library(ctx,db,tab,query)
+        if path=='/research/new':
+            if method=='GET':
+                if not ctx.user: return Response.redirect('/login')
+                return research_ui.create_form(ctx,db)
+            item=research.create_draft(db,ctx,form)
+            return Response.redirect(f'/research/draft/{item}')
+        if path=='/research/bookmark' and method=='POST':
+            item=c.identifier(first(form,'item'))
+            ws.set_bookmark(db,ctx,'publication',item,first(form,'enabled'))
+            return Response.redirect('/research?tab=bookmarks')
+        if path=='/research/collection' and method=='POST':
+            ws.set_bookmark(db,ctx,first(form,'kind'),c.identifier(first(form,'item')),first(form,'enabled'))
+            return Response.redirect('/research?tab=bookmarks')
+        parts=path.split('/')
+        if len(parts)>=3 and parts[2]=='snippet':
+            return self.snippet_route(ctx,db,method,parts,query,form)
+        if len(parts)>=3 and parts[2]=='note':
+            return self.note_route(ctx,db,method,parts,form)
+        if len(parts)>=5 and parts[2] in ('work','draft'):
+            item=c.identifier(parts[3])
+            action=parts[4]
+            if parts[2]=='draft' and action=='metadata':
+                if len(parts)==5 and method=='GET':
+                    return extras_ui.draft_metadata(ctx,db,self.git,research.draft_detail(db,ctx,item))
+                if len(parts)==6 and method=='POST':
+                    rx.update_metadata(db,ctx,self.git,item,parts[5],form)
+                    return Response.redirect(f'/research/draft/{item}/metadata')
+            if parts[2]=='draft' and len(parts)==5 and method=='POST' and action in ('save','preview'):
+                preview=research.edit_draft(db,ctx,item,form,save=action=='save')
+                if action=='preview':
+                    return research_ui.editor(ctx,db,*preview)
+                return Response.redirect(f'/research/draft/{item}')
+            if parts[2]=='work':
+                if len(parts)==5 and method=='POST':
+                    if action=='edit':
+                        research.start_revision(db,ctx,item,form)
+                        return Response.redirect(f'/research/draft/{item}')
+                    if action=='publish':
+                        research.publish(db,ctx,item,form,self.git)
+                        return Response.redirect(f'/research/work/{item}')
+                    if action in ('archive','restore'):
+                        research.change_state(db,ctx,item,form,action)
+                        return Response.redirect(f'/research/work/{item}')
+                if method=='GET':
+                    if len(parts)==5 and action=='history':
+                        return research_ui.history(ctx,*research.history(db,ctx,item))
+                    if len(parts)==5 and action=='compare':
+                        left=research.revision_detail(db,ctx,item,c.identifier(first(query,'from')))
+                        right=research.revision_detail(db,ctx,item,c.identifier(first(query,'to')))
+                        return research_ui.compare(ctx,db,left,right,git=self.git)
+                if len(parts) in (6,7) and action=='revision':
+                    revision=c.identifier(parts[5])
+                    row=research.revision_detail(db,ctx,item,revision)
+                    if method=='GET':
+                        if len(parts)==6:
+                            return research_ui.detail(ctx,db,row,git=self.git)
+                        if parts[6]=='download':
+                            return self.text_download(row['body'],f'research-{item}-r{revision}.md')
+                        if parts[6]=='export':
+                            data=json.dumps(rx.manifest(db,ctx,self.git,row),ensure_ascii=False,indent=2)
+                            return self.text_download(data,f'research-{item}-r{revision}.json','application/json; charset=utf-8')
+                        if parts[6]=='discussion':
+                            return extras_ui.discussion(ctx,db,row,query)
+                    elif len(parts)==7 and method=='POST':
+                        feedback_action=parts[6]
+                        if feedback_action in ('comment','review'):
+                            feedback.add_feedback(db,ctx,row,feedback_action,form)
+                        elif feedback_action=='discussion':
+                            feedback.change_discussion(db,ctx,row,form)
+                        elif feedback_action=='report':
+                            feedback.report(db,ctx,row,form)
+                        else:
+                            raise HTTPError('404 Not Found','Страница не найдена')
+                        return Response.redirect(f'/research/work/{item}/revision/{revision}/discussion')
+        if len(parts)==4 and method=='GET':
+            item=c.identifier(parts[3])
+            if parts[2]=='work':
+                return research_ui.detail(ctx,db,research.published_detail(db,ctx,item),git=self.git)
+            if parts[2]=='draft':
+                return research_ui.detail(ctx,db,research.draft_detail(db,ctx,item),draft=True)
+        raise HTTPError('404 Not Found','Страница не найдена')
+
     def route(self,ctx,db,method,path,query,form):
         if path in ('/login','/register','/recover'):
             if method=='GET':
@@ -420,6 +663,8 @@ class Application:
             if not ctx.user:
                 return Response.redirect('/login')
             return v.new_repo(ctx) if method=='GET' else self.create_repo(ctx,db,form)
+        if path=='/research' or path.startswith('/research/'):
+            return self.research_route(ctx,db,method,path,query,form)
         if path=='/community' or path.startswith('/community/'):
             return self.community_route(ctx,db,method,path,query,form)
         if path.startswith('/repo/'):
@@ -467,11 +712,10 @@ class Application:
                 return Response.redirect('/admin')
         if method=='GET':
             pages={
-                '/research':('Исследования','<span class="tag">Планируется · v0.5.0</span><p>Раздел научных и технических публикаций. Сейчас материалы можно размещать в собственном репозитории.</p><a href="/new">Создать репозиторий →</a>','research'),
-                '/docs':('Документация','<h2>Начало работы</h2><ol><li>Создайте аккаунт и сохраните резервный код.</li><li>Создайте публичный либо приватный репозиторий.</li><li>Через редактор добавляйте текстовые файлы и коммиты.</li></ol><h2>Community v0.4.0</h2><p>Ветки, теги и сравнение доступны в репозитории. Clone, push и pull выполняются через локальный Smart HTTP; приватное чтение и запись требуют токен с нужными правами. Владелец может предоставить роль читателя или участника; слияние в основную ветку выполняет владелец. Issues, Merge Requests и публичные форки доступны в локальной версии.</p><h2>Сообщество</h2><p>Открывайте общие обсуждения, подписывайтесь на разработчиков и создавайте организации с командами. Приглашения подтверждает получатель. Членство в организации не даёт прав Git; приватные проекты не попадают в ленту.</p>',''),
+                '/docs':('Документация','<h2>Начало работы</h2><ol><li>Создайте аккаунт и сохраните резервный код.</li><li>Создайте публичный либо приватный репозиторий.</li><li>Через редактор добавляйте текстовые файлы и коммиты.</li></ol><h2>Community v0.4.0</h2><p>Ветки, теги и сравнение доступны в репозитории. Clone, push и pull выполняются через локальный Smart HTTP; приватное чтение и запись требуют токен с нужными правами. Владелец может предоставить роль читателя или участника; слияние в основную ветку выполняет владелец. Issues, Merge Requests и публичные форки доступны в локальной версии.</p><h2>Сообщество</h2><p>Открывайте общие обсуждения, подписывайтесь на разработчиков и создавайте организации с командами. Приглашения подтверждает получатель. Членство в организации не даёт прав Git; приватные проекты не попадают в ленту.</p><h2>Research Workspace</h2><p>В <a href="/research">каталоге исследований</a> доступны черновики, публикации, ревизии и обсуждения. Wiki находится в репозиториях, Snippets и заметки — в Research Workspace. <a href="/research?tab=search">Общий поиск</a> учитывает текущие права; личные материалы включаются только в доступной области. Паспорт эксперимента, источники и Git-артефакты входят в опубликованную ревизию. Экспорт и история не обходят права доступа.</p>',''),
                 '/privacy':('Приватность','<p>Сервис не требует email или телефон, не использует внешние шрифты или аналитику. Пароли хешируются scrypt; сессии и резервные коды хранятся в виде хешей.</p><p>Приватное хранилище контролируется владельцем сервера; это не сквозное шифрование. Псевдоним не гарантирует анонимность. Git-коммиты содержат имя автора и время.</p><p>Списки подписок доступны только владельцам; состав организаций доступен их участникам. Приватные организации не отображаются в публичном каталоге. Этот релиз предназначен только для локальных испытаний.</p>',''),
                 '/guidelines':('Правила площадки','<p>DarckHub поддерживает техническое творчество и добросовестные исследования. Тематика проекта сама по себе не является причиной ограничения доступа.</p><p>Запрещены атаки на пользователей, публикация украденных личных данных, эксплуатация людей и заведомо незаконная деятельность. Жалобы рассматриваются индивидуально, решения фиксируются с причиной.</p>',''),
-                '/status':('Статус','<p><i class="status-dot"></i>Локальный процесс работает.</p><p>Версия: v0.4.0 Community. Публичный onion-сервис ещё не запущен. Здесь нет внешнего мониторинга.</p>','')}
+                '/status':('Статус',f'<p><i class="status-dot"></i>Локальный процесс работает.</p><p>Версия: v{__version__} Research Workspace. Локальная версия; без публичного развёртывания. Здесь нет внешнего мониторинга.</p>','')}
             if path in pages:
                 return v.information(ctx,*pages[path])
         raise HTTPError('404 Not Found','Страница не найдена')

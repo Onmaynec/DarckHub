@@ -17,6 +17,7 @@ from . import research as research, research_views as research_ui
 from . import workspace as ws, workspace_views as workspace_ui
 from . import research_extras as rx, research_feedback as feedback, research_extra_views as extras_ui
 from . import research_search_views as search_ui
+from . import account_security as sec, account_views as security_ui
 from .access import role_for, can_view, can_write_ref, can_issue_token
 from .gitstore import GitStore, GitError
 from .security import (TOKEN, USERNAME, REPONAME, SESSION_SECONDS, digest, token,
@@ -176,6 +177,7 @@ class Application:
         password = first(form,"password")
         if not USERNAME.fullmatch(name) or not valid_password(password):
             return Response(v.auth(ctx,mode,"Проверьте псевдоним (3–32 символа) и пароль (12–128 символов)."), "400 Bad Request")
+        db.execute("BEGIN IMMEDIATE")
         if not consume_attempt(db,"global-auth",80,600) or not consume_attempt(db,mode+":"+name):
             return Response(v.auth(ctx,mode,"Слишком много попыток. Повторите позже."), "429 Too Many Requests")
         if mode != 'login' and password != first(form,'confirm'):
@@ -185,7 +187,10 @@ class Application:
             verified = verify_password(password,row['password_hash'] if row else self.dummy_hash)
             if not row or not verified:
                 return Response(v.auth(ctx,mode,"Неверный псевдоним или пароль."), "401 Unauthorized")
+            if not sec.verify_factor(db,row['id'],first(form,'factor')):
+                return Response(v.auth(ctx,mode,"Неверный или уже использованный код 2FA."), "401 Unauthorized")
             self.rotate(ctx,db,row['id'])
+            sec.event(db,row['id'],'login')
             db.execute("DELETE FROM attempts WHERE subject=?", (mode+":"+name,))
             return Response.redirect('/')
         recovery = token()
@@ -199,10 +204,12 @@ class Application:
             old = first(form,"recovery")
             if not row or not TOKEN.fullmatch(old) or not hmac.compare_digest(row['recovery_hash'],digest(old)):
                 return Response(v.auth(ctx,mode,"Псевдоним или резервный код неверны."), "401 Unauthorized")
+            if not sec.verify_factor(db,row['id'],first(form,'factor')):
+                return Response(v.auth(ctx,mode,"Неверный или уже использованный код 2FA."), "401 Unauthorized")
             db.execute("UPDATE users SET password_hash=?, recovery_hash=? WHERE id=?",(password_hash(password),digest(recovery),row['id']))
-            db.execute("DELETE FROM sessions WHERE user_id=?",(row['id'],))
-            db.execute("DELETE FROM git_tokens WHERE user_id=?",(row['id'],))
+            sec.revoke_credentials(db,row['id'])
             self.rotate(ctx,db,row['id'])
+            sec.event(db,row['id'],'recovery')
         return Response(v.recovery(ctx,recovery,mode=='recover'))
 
     def catalog(self,ctx,db,query,mine=False):
@@ -646,11 +653,115 @@ class Application:
                 return research_ui.detail(ctx,db,research.draft_detail(db,ctx,item),draft=True)
         raise HTTPError('404 Not Found','Страница не найдена')
 
+    def security_route(self,ctx,db,method,path,form):
+        if not ctx.user:
+            return Response.redirect('/login') if method=='GET' else Response(
+                v.information(ctx,'Доступ запрещён','<p>Войдите в аккаунт.</p>'),'403 Forbidden')
+        uid=ctx.user['id']
+        if path=='/settings/security' and method=='GET':
+            return security_ui.overview(ctx,sec.overview(db,uid))
+        action=path.removeprefix('/settings/security/')
+        if method!='POST' or action not in {'setup','enable','disable','backup','password','recovery','session','sessions','token','tokens'}:
+            raise HTTPError('404 Not Found','Страница не найдена')
+        db.execute('BEGIN IMMEDIATE')
+        current=digest(ctx.session)
+        if not db.execute('SELECT 1 FROM sessions WHERE token_hash=? AND user_id=? AND expires_at>?',
+                          (current,uid,int(time.time()))).fetchone():
+            raise HTTPError('403 Forbidden','Сессия устарела')
+        def reject(message,status='400 Bad Request'):
+            return Response(security_ui.overview(ctx,sec.overview(db,uid),message),status)
+        def rotate_all():
+            sec.revoke_credentials(db,uid)
+            self.rotate(ctx,db,uid)
+        if action in ('session','sessions','token','tokens'):
+            if action=='session':
+                identifier=first(form,'id')
+                if identifier==current or db.execute('DELETE FROM sessions WHERE token_hash=? AND user_id=?',
+                                                       (identifier,uid)).rowcount!=1:
+                    return reject('Сессия не найдена.','404 Not Found')
+                sec.event(db,uid,'session-revoked')
+            elif action=='sessions':
+                db.execute('DELETE FROM sessions WHERE user_id=? AND token_hash<>?',(uid,current))
+                sec.event(db,uid,'sessions-revoked')
+            elif action=='token':
+                if db.execute('DELETE FROM git_tokens WHERE id=? AND user_id=?',(first(form,'id'),uid)).rowcount!=1:
+                    return reject('Токен не найден.','404 Not Found')
+                sec.event(db,uid,'token-revoked')
+            else:
+                db.execute('DELETE FROM git_tokens WHERE user_id=?',(uid,))
+                sec.event(db,uid,'tokens-revoked')
+            return Response.redirect('/settings/security')
+        # Лимит общий для всех чувствительных операций данного аккаунта.
+        subject='account-security:'+str(uid)
+        if not consume_attempt(db,subject,8,600):
+            return reject('Слишком много попыток. Повторите позже.','429 Too Many Requests')
+        enabled=sec.factor_enabled(db,uid)
+        if action=='enable':
+            pending=db.execute('SELECT secret FROM account_totp_pending WHERE session_hash=? AND user_id=? AND expires_at>?',
+                               (current,uid,int(time.time()))).fetchone()
+            if enabled or not pending:
+                return reject('Настройка 2FA устарела. Начните заново.')
+            counter=sec.matching_counter(pending['secret'],first(form,'factor').strip())
+            if counter is None:
+                return Response(security_ui.setup(ctx,pending['secret'],'Неверный код.'),'400 Bad Request')
+            db.execute('INSERT INTO account_totp(user_id,secret,last_counter) VALUES(?,?,?)',(uid,pending['secret'],counter))
+            codes=sec.renew_codes(db,uid)
+            rotate_all()
+            sec.event(db,uid,'totp-enabled')
+            db.execute('DELETE FROM attempts WHERE subject=?',(subject,))
+            return security_ui.codes(ctx,codes,'Резервные коды 2FA')
+        password=first(form,'password')
+        account=db.execute('SELECT password_hash FROM users WHERE id=?',(uid,)).fetchone()
+        if not account or not valid_password(password) or not verify_password(password,account['password_hash']):
+            return reject('Текущий пароль неверен.','401 Unauthorized')
+        if action=='setup':
+            if enabled:
+                return reject('2FA уже включена.')
+            secret=sec.new_secret()
+            db.execute('INSERT OR REPLACE INTO account_totp_pending(session_hash,user_id,secret,expires_at) VALUES(?,?,?,?)',
+                       (current,uid,secret,int(time.time())+600))
+            db.execute('DELETE FROM attempts WHERE subject=?',(subject,))
+            return security_ui.setup(ctx,secret)
+        if action in ('disable','backup') and not enabled:
+            return reject('2FA не включена.')
+        if action=='password':
+            new=first(form,'new_password')
+            if not valid_password(new) or new!=first(form,'confirm') or new==password:
+                return reject('Новый пароль должен отличаться от текущего, содержать 12–128 символов и совпадать с подтверждением.')
+        if not sec.verify_factor(db,uid,first(form,'factor')):
+            return reject('Неверный или уже использованный код 2FA.','401 Unauthorized')
+        if action=='disable':
+            db.execute('DELETE FROM account_totp WHERE user_id=?',(uid,))
+            db.execute('DELETE FROM account_backup_codes WHERE user_id=?',(uid,))
+            rotate_all()
+            sec.event(db,uid,'totp-disabled')
+        elif action=='backup':
+            codes=sec.renew_codes(db,uid)
+            rotate_all()
+            sec.event(db,uid,'backup-renewed')
+            db.execute('DELETE FROM attempts WHERE subject=?',(subject,))
+            return security_ui.codes(ctx,codes,'Резервные коды 2FA')
+        elif action=='password':
+            db.execute('UPDATE users SET password_hash=? WHERE id=?',(password_hash(new),uid))
+            rotate_all()
+            sec.event(db,uid,'password')
+        elif action=='recovery':
+            recovery=token()
+            db.execute('UPDATE users SET recovery_hash=? WHERE id=?',(digest(recovery),uid))
+            rotate_all()
+            sec.event(db,uid,'recovery-renewed')
+            db.execute('DELETE FROM attempts WHERE subject=?',(subject,))
+            return security_ui.codes(ctx,[recovery],'Новый код восстановления')
+        db.execute('DELETE FROM attempts WHERE subject=?',(subject,))
+        return Response.redirect('/settings/security')
+
     def route(self,ctx,db,method,path,query,form):
         if path in ('/login','/register','/recover'):
             if method=='GET':
                 return v.auth(ctx,path[1:])
             return self.authenticate(ctx,db,path,form)
+        if path=='/settings/security' or path.startswith('/settings/security/'):
+            return self.security_route(ctx,db,method,path,form)
         if path=='/logout' and method=='POST':
             self.rotate(ctx,db,None)
             return Response.redirect('/')
@@ -712,10 +823,10 @@ class Application:
                 return Response.redirect('/admin')
         if method=='GET':
             pages={
-                '/docs':('Документация','<h2>Начало работы</h2><ol><li>Создайте аккаунт и сохраните резервный код.</li><li>Создайте публичный либо приватный репозиторий.</li><li>Через редактор добавляйте текстовые файлы и коммиты.</li></ol><h2>Community v0.4.0</h2><p>Ветки, теги и сравнение доступны в репозитории. Clone, push и pull выполняются через локальный Smart HTTP; приватное чтение и запись требуют токен с нужными правами. Владелец может предоставить роль читателя или участника; слияние в основную ветку выполняет владелец. Issues, Merge Requests и публичные форки доступны в локальной версии.</p><h2>Сообщество</h2><p>Открывайте общие обсуждения, подписывайтесь на разработчиков и создавайте организации с командами. Приглашения подтверждает получатель. Членство в организации не даёт прав Git; приватные проекты не попадают в ленту.</p><h2>Research Workspace</h2><p>В <a href="/research">каталоге исследований</a> доступны черновики, публикации, ревизии и обсуждения. Wiki находится в репозиториях, Snippets и заметки — в Research Workspace. <a href="/research?tab=search">Общий поиск</a> учитывает текущие права; личные материалы включаются только в доступной области. Паспорт эксперимента, источники и Git-артефакты входят в опубликованную ревизию. Экспорт и история не обходят права доступа.</p>',''),
-                '/privacy':('Приватность','<p>Сервис не требует email или телефон, не использует внешние шрифты или аналитику. Пароли хешируются scrypt; сессии и резервные коды хранятся в виде хешей.</p><p>Приватное хранилище контролируется владельцем сервера; это не сквозное шифрование. Псевдоним не гарантирует анонимность. Git-коммиты содержат имя автора и время.</p><p>Списки подписок доступны только владельцам; состав организаций доступен их участникам. Приватные организации не отображаются в публичном каталоге. Этот релиз предназначен только для локальных испытаний.</p>',''),
+                '/docs':('Документация','<h2>Начало работы</h2><ol><li>Создайте аккаунт и сохраните резервный код.</li><li>Создайте публичный либо приватный репозиторий.</li><li>Через редактор добавляйте текстовые файлы и коммиты.</li></ol><h2>Community v0.4.0</h2><p>Ветки, теги и сравнение доступны в репозитории. Clone, push и pull выполняются через локальный Smart HTTP; приватное чтение и запись требуют токен с нужными правами. Владелец может предоставить роль читателя или участника; слияние в основную ветку выполняет владелец. Issues, Merge Requests и публичные форки доступны в локальной версии.</p><h2>Сообщество</h2><p>Открывайте общие обсуждения, подписывайтесь на разработчиков и создавайте организации с командами. Приглашения подтверждает получатель. Членство в организации не даёт прав Git; приватные проекты не попадают в ленту.</p><h2>Research Workspace</h2><p>В <a href="/research">каталоге исследований</a> доступны черновики, публикации, ревизии и обсуждения. Wiki находится в репозиториях, Snippets и заметки — в Research Workspace. <a href="/research?tab=search">Общий поиск</a> учитывает текущие права; личные материалы включаются только в доступной области. Паспорт эксперимента, источники и Git-артефакты входят в опубликованную ревизию. Экспорт и история не обходят права доступа.</p><h2>Privacy &amp; Security</h2><p>В <a href="/settings/security">центре безопасности</a> доступны 2FA, резервные коды, смена пароля, отзыв сессий и Git-токенов. При включённой 2FA восстановление пароля также требует одноразовый либо резервный код 2FA.</p>',''),
+                '/privacy':('Приватность','<p>Сервис не требует email или телефон, не использует внешние шрифты или аналитику. Пароли хешируются scrypt; сессии и резервные коды хранятся в виде хешей. Секрет TOTP хранится в локальной базе и требует защиты резервной копии. Центр безопасности показывает ваши активные сессии, токены и последние действия защиты.</p><p>Приватное хранилище контролируется владельцем сервера; это не сквозное шифрование. Псевдоним не гарантирует анонимность. Git-коммиты содержат имя автора и время.</p><p>Списки подписок доступны только владельцам; состав организаций доступен их участникам. Приватные организации не отображаются в публичном каталоге. Этот релиз предназначен только для локальных испытаний.</p>',''),
                 '/guidelines':('Правила площадки','<p>DarckHub поддерживает техническое творчество и добросовестные исследования. Тематика проекта сама по себе не является причиной ограничения доступа.</p><p>Запрещены атаки на пользователей, публикация украденных личных данных, эксплуатация людей и заведомо незаконная деятельность. Жалобы рассматриваются индивидуально, решения фиксируются с причиной.</p>',''),
-                '/status':('Статус',f'<p><i class="status-dot"></i>Локальный процесс работает.</p><p>Версия: v{__version__} Research Workspace. Локальная версия; без публичного развёртывания. Здесь нет внешнего мониторинга.</p>','')}
+                '/status':('Статус',f'<p><i class="status-dot"></i>Локальный процесс работает.</p><p>Версия: v{__version__} Privacy & Security. Локальная версия; без публичного развёртывания. Здесь нет внешнего мониторинга.</p>','')}
             if path in pages:
                 return v.information(ctx,*pages[path])
         raise HTTPError('404 Not Found','Страница не найдена')

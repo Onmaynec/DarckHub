@@ -60,6 +60,7 @@ def layout(ctx, title, body, active=""):
     if user:
         admin = '<a class="button quiet" href="/admin">Админ</a>' if user["admin"] else ""
         account = (f'{admin}<a class="button quiet" href="/u/{e(user["username"])}">{icon("user")} {e(user["username"])}</a>'
+                   f'<a class="button quiet" href="/settings/security" aria-label="Безопасность аккаунта">{icon("lock")} Безопасность</a>'
                    f'<a class="button primary" href="/new">{icon("plus")} Репозиторий</a>'
                    f'<form class="inline" method="post" action="/logout">{csrf(ctx)}<button class="quiet" type="submit">Выйти</button></form>')
     else:
@@ -69,7 +70,7 @@ def layout(ctx, title, body, active=""):
                  f'<form class="global-search" method="get" action="/"><input name="q" type="search" maxlength="120" aria-label="Поиск репозиториев" placeholder="Поиск репозиториев…"><button class="search-submit" type="submit" aria-label="Найти репозиторий">{icon("search")}</button></form>')
     return f'''<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark"><meta name="description" content="DarckHub — независимая платформа разработки"><title>{e(title)} — DarckHub</title><link rel="icon" href="/static/favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="/static/style.css"></head><body>
 <a class="skip" href="#content">Перейти к содержимому</a><header class="topbar"><a class="brand" href="/" aria-label="DarckHub, главная"><img src="/static/logo.webp" alt="DarckHub"></a><nav aria-label="Основная навигация">{nav}</nav>{search_form}<div class="account">{account}</div></header>
-<div class="statusbar"><span><i class="status-dot"></i>Локальный режим</span><span class="status-detail">Code hosting / Research / Community</span><span class="version">DarckHub v{__version__} · Research Workspace</span></div>
+<div class="statusbar"><span><i class="status-dot"></i>Локальный режим</span><span class="status-detail">Code hosting / Research / Community</span><span class="version">DarckHub v{__version__} · Privacy & Security</span></div>
 <main id="content" class="content">{body}</main><footer><a class="footer-brand" href="/"><img alt="" src="/static/favicon.svg">DarckHub</a><span>Независимая платформа разработки</span><div class="footer-links"><a href="/docs">Документация</a><a href="/privacy">Приватность</a><a href="/guidelines">Правила</a><a href="/status">Статус</a></div></footer></body></html>'''
 
 
@@ -89,6 +90,8 @@ def auth(ctx, mode, error=""):
     if is_recover:
         fields += form_input("Код восстановления", "recovery", "password", attrs='required maxlength="100" autocomplete="off"')
     fields += form_input("Новый пароль" if is_recover else "Пароль", "password", "password", attrs='required maxlength="128" ' + ('minlength="12" autocomplete="new-password"' if mode != 'login' else 'autocomplete="current-password"'))
+    if not is_register:
+        fields += form_input("Код 2FA или резервный код (если включена)", "factor", "password", attrs='maxlength="43" autocomplete="one-time-code"')
     if mode != "login":
         fields += form_input("Повторите пароль", "confirm", "password", attrs='required minlength="12" maxlength="128" autocomplete="new-password"')
     description = "Без электронной почты и телефона. Используйте отдельный псевдоним." if is_register else "Введите выданный при регистрации резервный код." if is_recover else "Введите псевдоним и пароль."

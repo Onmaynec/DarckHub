@@ -335,9 +335,11 @@ def start_revision(db,ctx,item,form):
         FROM research_revisions WHERE publication_id=? AND revision=?""",(int(time.time()),item,row['published_revision']))
     db.execute("""INSERT INTO research_draft_tags(publication_id,tag)
         SELECT publication_id,tag FROM research_revision_tags WHERE publication_id=? AND revision=?""",(item,row['published_revision']))
+    from . import research_extras
+    research_extras.copy_to_draft(db,item,row['published_revision'])
 
 
-def publish(db,ctx,item,form):
+def publish(db,ctx,item,form,git=None):
     row=checked_draft(db,ctx,item,form)
     if value(form,'confirm')!='yes':
         fail('Подтвердите публикацию сохранённого черновика')
@@ -346,6 +348,8 @@ def publish(db,ctx,item,form):
     revision=(row['published_revision'] or 0)+1
     if revision>MAX_REVISIONS:
         fail('Достигнут лимит ревизий','409 Conflict')
+    from . import research_extras
+    research_extras.validate_for_publish(db,ctx,git,row)
     action_limit(db,ctx)
     now=int(time.time())
     db.execute("""INSERT INTO research_revisions(publication_id,revision,title,abstract,category,kind,body,license,created_at)
@@ -353,6 +357,7 @@ def publish(db,ctx,item,form):
         (revision,now,item))
     db.execute("""INSERT INTO research_revision_tags(publication_id,revision,tag)
         SELECT publication_id,?,tag FROM research_draft_tags WHERE publication_id=?""",(revision,item))
+    research_extras.publish_snapshot(db,item,revision)
     db.execute("UPDATE research_publications SET state='published',published_revision=?,updated_at=? WHERE id=?",(revision,now,item))
     db.execute('DELETE FROM research_drafts WHERE publication_id=?',(item,))
     return revision

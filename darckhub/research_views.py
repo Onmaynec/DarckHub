@@ -35,6 +35,8 @@ def shell(ctx,tab,body,title=None,count=None):
                 f'{" aria-current=page" if key==tab else ""}>{v.icon(icon)} {v.e(label)}</a>'
                 for key,(label,icon) in TABS.items() if ctx.user or key in ('catalog','snippets'))
     left=v.panel('Research Hub',nav)
+    if ctx.user and ctx.user['admin']:
+        left+=v.panel('Модерация','<a class="list-link" href="/research/moderation">Модерация исследований</a>')
     if ctx.user:
         left+=v.panel('Личное пространство','<p class="muted">Черновики и личные заметки доступны только автору. Привязка к репозиторию не меняет его права.</p><a class="button primary" href="/research/new">Новый черновик</a>')
     else:
@@ -44,7 +46,7 @@ def shell(ctx,tab,body,title=None,count=None):
         right+=v.panel('Результаты','<div class="research-counter"><strong>'+str(count)+'</strong><span>В текущей выдаче</span></div><p class="muted">Счётчик учитывает фильтры и область доступа.</p>')
     cats=''.join(f'<a class="list-link" href="{v.url("/research",tab="catalog",category=key)}">{v.e(label)}</a>' for key,label in r.CATEGORIES.items())
     right+=v.panel('Категории',cats)
-    right+=v.panel('Этап разработки','<span class="tag">v0.5.0 · Research Hub</span><p class="muted">Каталог, публикации, Wiki, Snippets, заметки и коллекции готовы. Далее — источники и рецензирование.</p>')
+    right+=v.panel('Этап разработки','<span class="tag">v0.5.0 · Research Hub</span><p class="muted">Каталог, публикации, Wiki, Snippets, заметки, источники и рецензирование готовы. Далее — поиск и интеграция.</p>')
     content=f'<div class="workspace explore-grid research-grid"><aside>{left}</aside><section class="panel research-panel"><div class="eyebrow">DARCKHUB / RESEARCH WORKSPACE</div>{body}</section><aside>{right}</aside></div>'
     return v.layout(ctx,title or TABS.get(tab,('Исследования',))[0],content,'research')
 
@@ -137,7 +139,7 @@ def content(row):
     return body
 
 
-def detail(ctx,db,row,draft=False):
+def detail(ctx,db,row,draft=False,git=None):
     if draft:
         return editor(ctx,db,row)
     state=row['state'];item=row['id']
@@ -148,10 +150,12 @@ def detail(ctx,db,row,draft=False):
     if row['scope']=='repository':
         body+=f'<p class="muted">Репозиторий: <a href="/repo/{v.e(row["repo_owner"])}/{v.e(row["repo_name"])}">{v.e(row["repo_owner"])}/{v.e(row["repo_name"])}</a></p>'
     body+=f'<p class="muted">Опубликованная ревизия: {revision} · Текущая: {row["published_revision"]}</p>'
-    body+=f'<div class="actions research-tools"><a class="button quiet" href="{path}/history">История</a><a class="button quiet" href="{path}/revision/{revision}/download">Скачать Markdown</a>'
+    body+=f'<div class="actions research-tools"><a class="button quiet" href="{path}/history">История</a><a class="button quiet" href="{path}/revision/{revision}/download">Скачать Markdown</a><a class="button quiet" href="{path}/revision/{revision}/export">JSON · Метаданные</a>'
     if revision!=row['published_revision']:
         body+=f'<a class="button quiet" href="{path}">Текущая ревизия</a>'
     body+='</div>'+content(row)
+    from . import research_extra_views
+    body+=research_extra_views.snapshot_sections(ctx,db,git,row)
     if row['state']=='published' and ctx.user:
         saved=r.is_bookmarked(db,r.uid(ctx),item)
         body+=form(ctx,'/research','bookmark','', 'Убрать из закладок' if saved else 'Сохранить в закладки',
@@ -186,6 +190,7 @@ def editor(ctx,db,row,preview_tags=None):
     if preview:
         body+='<p class="alert">Предпросмотр несохранённых изменений. Публикация не изменена.</p>'
     if r.may_edit(db,ctx,row):
+        body+=f'<section class="research-editor-actions"><h2>Воспроизводимость</h2><p class="muted">Сохраните текст перед переходом. Паспорт эксперимента, источники и Git-артефакты входят в общий снимок черновика.</p><a class="button quiet" href="{path}/metadata">Метаданные исследования</a></section>'
         fields=(v.form_input('Название','title',value=row['title'],attrs='required maxlength=120')+
             f'<label>Аннотация<textarea name="abstract" rows="4" maxlength="600">{v.e(row["abstract"])}</textarea></label>'+
             f'<label>Категория<select name="category">{options(r.CATEGORIES,row["category"])}</select></label>'+
@@ -195,7 +200,7 @@ def editor(ctx,db,row,preview_tags=None):
             f'<label>Markdown<textarea class="research-source" name="body" rows="18" maxlength="65536" spellcheck="false">\n{v.e(row["body"])}</textarea></label>')
         help_text=('<details class="markdown-help"><summary>Поддерживаемый Markdown</summary><p># Заголовки, **жирный**, *курсив*, '
             '`код`, списки, &gt; цитаты, таблицы с разделителями |, блоки из трёх обратных кавычек, '
-            'ссылки [текст](https://...). Источники можно перечислить в тексте. Внутренние ссылки на Wiki и Snippets не встраивают содержимое. HTML и изображения не загружаются. '
+            'ссылки [текст](https://...). Источники можно перечислить в тексте или в отдельной форме метаданных. Внутренние ссылки на Wiki и Snippets не встраивают содержимое. HTML и изображения не загружаются. '
             'До 64 КиБ UTF-8, 4096 строк, до 4096 символов в строке.</p></details>')
         body+=f'<form class="stack research-editor" method="post" action="{path}/save">{v.csrf(ctx)}<input type="hidden" name="version" value="{row["version"]}"><input type="hidden" name="base_revision" value="{row["base_revision"] or 0}">{fields}{help_text}<div class="actions"><button type="submit" class="primary">Сохранить черновик</button><button type="submit" class="quiet" formaction="{path}/preview">Предпросмотр</button></div></form>'
     else:
@@ -226,7 +231,7 @@ def history(ctx,row,revisions):
     return shell(ctx,'catalog',body,'История ревизий')
 
 
-def compare(ctx,db,left,right):
+def compare(ctx,db,left,right,git=None):
     path=f'/research/work/{left["id"]}'
     a,b=left['revision'],right['revision']
     body=f'<a href="{path}/history">← История</a><h1>Сравнение r{a} → r{b}</h1><p class="muted">Изменения метаданных и текста</p>'
@@ -236,6 +241,8 @@ def compare(ctx,db,left,right):
     lt,rt=r.tags_for(db,left['id'],a),r.tags_for(db,right['id'],b)
     if lt!=rt:
         body+='<h3>Теги</h3><p>'+v.e(', '.join(lt))+' → '+v.e(', '.join(rt))+'</p>'
+    from . import research_extra_views
+    body+=research_extra_views.compare_metadata(ctx,db,git,left,right)
     if left['body']==right['body']:
         body+='<p class="muted">Текст не изменился.</p>'
     else:

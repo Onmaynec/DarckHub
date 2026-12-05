@@ -15,6 +15,7 @@ from . import git_http, collaboration as c, collab_views as cv
 from . import community as community, community_views as community_ui
 from . import research as research, research_views as research_ui
 from . import workspace as ws, workspace_views as workspace_ui
+from . import research_extras as rx, research_feedback as feedback, research_extra_views as extras_ui
 from .access import role_for, can_view, can_write_ref, can_issue_token
 from .gitstore import GitStore, GitError
 from .security import (TOKEN, USERNAME, REPONAME, SESSION_SECONDS, digest, token,
@@ -541,6 +542,12 @@ class Application:
     def research_route(self,ctx,db,method,path,query,form):
         # Проверки ACL, CAS и чтение/изменения образуют целостный снимок.
         db.execute('BEGIN IMMEDIATE' if method=='POST' else 'BEGIN')
+        if path=='/research/moderation' and method=='GET':
+            return extras_ui.moderation(ctx,db,query)
+        if path in ('/research/moderation/hide','/research/moderation/resolve','/research/moderation/restore') and method=='POST':
+            action=path.rsplit('/',1)[1]
+            feedback.moderate(db,ctx,action,form)
+            return Response.redirect('/research/moderation?tab='+('hidden' if action=='hide' else 'audit'))
         if path=='/research' and method=='GET':
             tab=first(query,'tab','catalog')
             if tab not in research_ui.TABS:
@@ -575,6 +582,12 @@ class Application:
         if len(parts)>=5 and parts[2] in ('work','draft'):
             item=c.identifier(parts[3])
             action=parts[4]
+            if parts[2]=='draft' and action=='metadata':
+                if len(parts)==5 and method=='GET':
+                    return extras_ui.draft_metadata(ctx,db,self.git,research.draft_detail(db,ctx,item))
+                if len(parts)==6 and method=='POST':
+                    rx.update_metadata(db,ctx,self.git,item,parts[5],form)
+                    return Response.redirect(f'/research/draft/{item}/metadata')
             if parts[2]=='draft' and len(parts)==5 and method=='POST' and action in ('save','preview'):
                 preview=research.edit_draft(db,ctx,item,form,save=action=='save')
                 if action=='preview':
@@ -586,7 +599,7 @@ class Application:
                         research.start_revision(db,ctx,item,form)
                         return Response.redirect(f'/research/draft/{item}')
                     if action=='publish':
-                        research.publish(db,ctx,item,form)
+                        research.publish(db,ctx,item,form,self.git)
                         return Response.redirect(f'/research/work/{item}')
                     if action in ('archive','restore'):
                         research.change_state(db,ctx,item,form,action)
@@ -597,19 +610,35 @@ class Application:
                     if len(parts)==5 and action=='compare':
                         left=research.revision_detail(db,ctx,item,c.identifier(first(query,'from')))
                         right=research.revision_detail(db,ctx,item,c.identifier(first(query,'to')))
-                        return research_ui.compare(ctx,db,left,right)
-                    if len(parts) in (6,7) and action=='revision':
-                        revision=c.identifier(parts[5])
-                        row=research.revision_detail(db,ctx,item,revision)
+                        return research_ui.compare(ctx,db,left,right,git=self.git)
+                if len(parts) in (6,7) and action=='revision':
+                    revision=c.identifier(parts[5])
+                    row=research.revision_detail(db,ctx,item,revision)
+                    if method=='GET':
                         if len(parts)==6:
-                            return research_ui.detail(ctx,db,row)
+                            return research_ui.detail(ctx,db,row,git=self.git)
                         if parts[6]=='download':
-                            return Response(row['body'],mime='text/plain; charset=utf-8',
-                                headers=(('Content-Disposition',f'attachment; filename="research-{item}-r{revision}.md"'),))
+                            return self.text_download(row['body'],f'research-{item}-r{revision}.md')
+                        if parts[6]=='export':
+                            data=json.dumps(rx.manifest(db,ctx,self.git,row),ensure_ascii=False,indent=2)
+                            return self.text_download(data,f'research-{item}-r{revision}.json','application/json; charset=utf-8')
+                        if parts[6]=='discussion':
+                            return extras_ui.discussion(ctx,db,row,query)
+                    elif len(parts)==7 and method=='POST':
+                        feedback_action=parts[6]
+                        if feedback_action in ('comment','review'):
+                            feedback.add_feedback(db,ctx,row,feedback_action,form)
+                        elif feedback_action=='discussion':
+                            feedback.change_discussion(db,ctx,row,form)
+                        elif feedback_action=='report':
+                            feedback.report(db,ctx,row,form)
+                        else:
+                            raise HTTPError('404 Not Found','Страница не найдена')
+                        return Response.redirect(f'/research/work/{item}/revision/{revision}/discussion')
         if len(parts)==4 and method=='GET':
             item=c.identifier(parts[3])
             if parts[2]=='work':
-                return research_ui.detail(ctx,db,research.published_detail(db,ctx,item))
+                return research_ui.detail(ctx,db,research.published_detail(db,ctx,item),git=self.git)
             if parts[2]=='draft':
                 return research_ui.detail(ctx,db,research.draft_detail(db,ctx,item),draft=True)
         raise HTTPError('404 Not Found','Страница не найдена')

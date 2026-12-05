@@ -396,7 +396,7 @@ class WorkspaceMigrationTests(unittest.TestCase):
             app=Application(root)
             self.assertEqual(app.git.head(sid),head)
             with app.storage.connect() as db:
-                self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0],2)
+                self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0],research_schema.SCHEMA_VERSION)
                 self.assertEqual(tuple(db.execute('SELECT title,body,version FROM research_notes').fetchone()),('Retained note','Text',1))
                 self.assertEqual(db.execute('SELECT title FROM research_drafts').fetchone()[0],'Retained draft')
                 self.assertEqual(tuple(db.execute('SELECT title,body FROM research_revisions WHERE publication_id=2').fetchone()),('Retained publication','Published text'))

@@ -118,3 +118,11 @@
 
 .wiki-heading { margin-bottom:14px; }
 @media (max-width:640px) { .wiki-tree { padding-left:7px; } }
+
+/* Воспроизводимость и обсуждения Research. */
+.research-artifact { min-width:0; margin:10px 0; padding:12px; border:1px solid var(--border); border-radius:var(--radius); overflow-wrap:anywhere; }
+.research-artifact code { overflow-wrap:anywhere; }
+.research-report { margin:10px 0; padding:9px; border:1px solid var(--border); border-radius:var(--radius); }
+.research-report summary { cursor:pointer; color:var(--muted); }
+.research-preview>.markdown-body { min-width:0; }
+.research-panel .research-card+.research-card { margin-top:10px; }

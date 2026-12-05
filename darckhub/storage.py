@@ -4,7 +4,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-from . import research_schema, account_security, discovery
+from . import research_schema, account_security, discovery, developer
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -187,7 +187,7 @@ class Storage:
             if version > research_schema.SCHEMA_VERSION or version < 0:
                 raise sqlite3.DatabaseError('Версия схемы не поддерживается; не изменяйте базу')
             execute_schema(db, SCHEMA)  # прежние добавочные таблицы v0.1–v0.4
-            migrations = {1: research_schema.SCHEMA, 2: research_schema.MIGRATION_2, 3: research_schema.MIGRATION_3, 4: account_security.MIGRATION_4, 5: discovery.MIGRATION_5}
+            migrations = {1: research_schema.SCHEMA, 2: research_schema.MIGRATION_2, 3: research_schema.MIGRATION_3, 4: account_security.MIGRATION_4, 5: discovery.MIGRATION_5, 6: developer.MIGRATION_6}
             for target in range(version+1,research_schema.SCHEMA_VERSION+1):
                 if target not in migrations:
                     raise sqlite3.DatabaseError('Отсутствует обязательная миграция')
@@ -200,7 +200,7 @@ class Storage:
             note_columns={row['name'] for row in db.execute("PRAGMA table_info(research_notes)")}
             links_columns={row['name'] for row in db.execute("PRAGMA table_info(research_git_links)")}
             report_columns={row['name'] for row in db.execute("PRAGMA table_info(research_reports)")}
-            if (not discovery.TABLES.issubset(tables) or not account_security.TABLES.issubset(tables) or not research_schema.TABLES.issubset(tables) or not research_schema.TRIGGERS.issubset(triggers)
+            if (not developer.TABLES.issubset(tables) or not discovery.TABLES.issubset(tables) or not account_security.TABLES.issubset(tables) or not research_schema.TABLES.issubset(tables) or not research_schema.TRIGGERS.issubset(triggers)
                     or 'version' not in note_columns or 'sha256' not in links_columns or 'reported_revision' not in report_columns):
                 raise sqlite3.DatabaseError('Не найдена обязательная схема; восстановите резервную копию')
 

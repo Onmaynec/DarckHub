@@ -202,3 +202,17 @@
 .discovery-grid .pagination{flex-wrap:wrap}
 @media(max-width:900px){.discovery-filters{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:480px){.discovery-filters{grid-template-columns:minmax(0,1fr)}.discovery-filters .filter-search{grid-column:1/-1}}
+
+/* Developer workspace, owner-only readiness draft. */
+.developer-grid{display:grid;grid-template-columns:minmax(0,1.9fr) minmax(245px,1fr);gap:14px;max-width:1180px;margin:6px auto;align-items:start}
+.developer-grid .panel{min-width:0}
+.readiness-commit{display:grid;gap:6px;background:var(--canvas);border:1px solid var(--border);border-radius:4px;padding:12px;margin:0 0 14px}
+.readiness-commit code,.readiness-line code{overflow-wrap:anywhere;word-break:break-all;color:#f3b4c3}
+.readiness-line{display:flex;align-items:start;justify-content:space-between;gap:10px;padding:10px 0;border-bottom:1px solid var(--border)}
+.readiness-line span,.readiness-line code{min-width:0}
+.readiness-ok{color:var(--success)}
+.readiness-choice{padding:10px 3px;border-bottom:1px solid var(--border);align-items:flex-start}
+.readiness-choice:last-child{border-bottom:0}
+.release-notes{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:12px}
+.developer-grid aside .button{margin:0 0 10px}
+@media(max-width:720px){.developer-grid{grid-template-columns:minmax(0,1fr)}}

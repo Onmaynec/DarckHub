@@ -1,5 +1,7 @@
 """Research Workspace: серверный HTML, данные только из проверенной области."""
-from . import research as r, views as v
+import difflib
+
+from . import markdown, research as r, views as v
 from .collab_views import form
 
 TABS={
@@ -40,7 +42,7 @@ def shell(ctx,tab,body,title=None,count=None):
         right+=v.panel('Результаты','<div class="research-counter"><strong>'+str(count)+'</strong><span>В текущей выдаче</span></div><p class="muted">Счётчик учитывает фильтры и область доступа.</p>')
     cats=''.join(f'<a class="list-link" href="{v.url("/research",tab="catalog",category=key)}">{v.e(label)}</a>' for key,label in r.CATEGORIES.items())
     right+=v.panel('Категории',cats)
-    right+=v.panel('Этап разработки','<span class="tag">v0.5.0 · Research Hub</span><p class="muted">Каталог и карточка черновика готовы. Редактор, публикация ревизий, Wiki и Snippets — следующие этапы.</p>')
+    right+=v.panel('Этап разработки','<span class="tag">v0.5.0 · Research Hub</span><p class="muted">Каталог, редактор, ревизии и Markdown готовы. Далее — Wiki, Snippets и заметки.</p>')
     content=f'<div class="workspace explore-grid research-grid"><aside>{left}</aside><section class="panel research-panel"><div class="eyebrow">DARCKHUB / RESEARCH WORKSPACE</div>{body}</section><aside>{right}</aside></div>'
     return v.layout(ctx,title or TABS.get(tab,('Исследования',))[0],content,'research')
 
@@ -59,11 +61,8 @@ def filter_form(tab,opts):
 
 
 def tags(db,row,draft=False):
-    if draft:
-        rows=db.execute('SELECT tag FROM research_draft_tags WHERE publication_id=? ORDER BY tag LIMIT 12',(row['id'],)).fetchall()
-    else:
-        rows=db.execute('SELECT tag FROM research_revision_tags WHERE publication_id=? AND revision=? ORDER BY tag LIMIT 12',(row['id'],row['published_revision'])).fetchall()
-    return ''.join(f'<span class="tag">{v.e(t["tag"])}</span>' for t in rows)
+    revision=None if draft else (row['revision'] if 'revision' in row.keys() else row['published_revision'])
+    return ''.join(f'<span class="tag">{v.e(t)}</span>' for t in r.tags_for(db,row['id'],revision))
 
 
 def card(db,row,draft=False):
@@ -110,32 +109,145 @@ def create_form(ctx,db):
         f'<label>Планируемая видимость<select name="scope">{options(r.SCOPES,"personal")}</select></label>'+
         f'<label>Репозиторий (только для области «По правам репозитория»)<select name="repo_id">{repo_options}</select></label>')
     body=('<h1>Новый черновик</h1><p class="muted">Заполните карточку будущей работы. '
-        'Даже при выборе публичной видимости черновик остаётся личным. Полный текст, история и публикация появятся на этапе 03.</p>'+
+        'Даже при выборе публичной видимости черновик остаётся личным. Область доступа и привязка фиксируются при создании.</p>'+
         form(ctx,'/research','new',fields,'Создать черновик',primary=True))
     return shell(ctx,'drafts',body,'Новый черновик')
 
 
-def detail(ctx,db,row,draft=False):
-    state='draft' if draft else row['state'];item=row['id']
-    tab='drafts' if draft else 'catalog'
-    body=f'<a href="{v.url("/research",tab=tab)}">← К каталогу</a><div class="heading-row research-title"><h1>{v.e(row["title"])}</h1><span class="research-state {state}">{v.e(r.STATES[state])}</span></div>'
-    body+=f'<div class="research-card-meta"><a href="/u/{v.e(row["author"])}">{v.icon("user")} {v.e(row["author"])}</a><span>{v.date(row["display_at"])}</span></div><div class="research-tags"><span class="tag">{v.e(r.CATEGORIES[row["category"]])}</span><span class="tag">{v.e(r.KINDS[row["kind"]])}</span><span class="tag">{v.e(r.SCOPES[row["scope"]])}</span>{tags(db,row,draft)}</div>'
-    if row['scope']=='repository':
-        body+=f'<p class="muted">Репозиторий: <a href="/repo/{v.e(row["repo_owner"])}/{v.e(row["repo_name"])}">{v.e(row["repo_owner"])}/{v.e(row["repo_name"])}</a></p>'
-    body+=f'<h2>Аннотация</h2><p class="discussion-text">{v.e(row["abstract"] or "Без аннотации")}</p>'
-    if draft:
-        body+=f'<p class="muted">Версия черновика: {row["version"]} · Видимость только автору</p><p class="alert">Полный редактор и публикация — следующий этап разработки.</p>'
-    else:
-        body+=f'<p class="muted">Опубликованная ревизия: {row["published_revision"]}</p>'
+def confirmation(ctx,item,action,fields,label,description):
+    return form(ctx,f'/research/work/{item}',action,
+        f'<label class="choice"><input type="checkbox" name="confirm" value="yes" required>{v.e(description)}</label>',
+        label,fields,primary=action in ('publish','restore'))
+
+
+def metadata(row):
+    return (f'<div class="research-card-meta"><a href="/u/{v.e(row["author"])}">{v.icon("user")} {v.e(row["author"])}</a>'
+            f'<span>{v.date(row["display_at"])}</span></div>'
+            f'<div class="research-tags"><span class="tag">{v.e(r.CATEGORIES[row["category"]])}</span>'
+            f'<span class="tag">{v.e(r.KINDS[row["kind"]])}</span><span class="tag">{v.e(r.SCOPES[row["scope"]])}</span></div>')
+
+
+def content(row):
+    body=f'<h2>Аннотация</h2><p class="discussion-text">{v.e(row["abstract"] or "Без аннотации")}</p>'
     if row['license']:
         body+=f'<p>Лицензия / условия: {v.e(row["license"])}</p>'
-    if row['body']:
-        body+=f'<h2>Содержание</h2><pre class="research-text">{v.e(row["body"])}</pre>'
-    if not draft and row['state']=='published' and ctx.user:
+    body+='<h2>Содержание</h2>'+(markdown.render(row['body']) if row['body'] else '<p class="muted">Содержание пока пусто.</p>')
+    return body
+
+
+def detail(ctx,db,row,draft=False):
+    if draft:
+        return editor(ctx,db,row)
+    state=row['state'];item=row['id']
+    revision=row['revision'] if 'revision' in row.keys() else row['published_revision']
+    path=f'/research/work/{item}'
+    body=f'<a href="/research">← К каталогу</a><div class="heading-row research-title"><h1>{v.e(row["title"])}</h1><span class="research-state {state}">{v.e(r.STATES[state])}</span></div>'
+    body+=metadata(row)+'<div class="research-tags">'+tags(db,row)+'</div>'
+    if row['scope']=='repository':
+        body+=f'<p class="muted">Репозиторий: <a href="/repo/{v.e(row["repo_owner"])}/{v.e(row["repo_name"])}">{v.e(row["repo_owner"])}/{v.e(row["repo_name"])}</a></p>'
+    body+=f'<p class="muted">Опубликованная ревизия: {revision} · Текущая: {row["published_revision"]}</p>'
+    body+=f'<div class="actions research-tools"><a class="button quiet" href="{path}/history">История</a><a class="button quiet" href="{path}/revision/{revision}/download">Скачать Markdown</a>'
+    if revision!=row['published_revision']:
+        body+=f'<a class="button quiet" href="{path}">Текущая ревизия</a>'
+    body+='</div>'+content(row)
+    if row['state']=='published' and ctx.user:
         saved=r.is_bookmarked(db,r.uid(ctx),item)
         body+=form(ctx,'/research','bookmark','', 'Убрать из закладок' if saved else 'Сохранить в закладки',
                    {'item':item,'enabled':'no' if saved else 'yes'})
-    return shell(ctx,tab,body,row['title'])
+    if revision==row['published_revision'] and r.may_edit(db,ctx,row):
+        body+='<section class="research-editor-actions"><h2>Управление публикацией</h2>'
+        if db.execute('SELECT 1 FROM research_drafts WHERE publication_id=?',(item,)).fetchone():
+            body+=f'<a class="button primary" href="/research/draft/{item}">Открыть черновик новой ревизии</a>'
+        elif revision<r.MAX_REVISIONS:
+            body+=form(ctx,path,'edit','<p class="muted">Создать личную копию текущей ревизии. Опубликованный материал не изменится.</p>',
+                       'Создать черновик новой ревизии',{'revision':revision},primary=True)
+        if state=='published':
+            body+=confirmation(ctx,item,'archive',{'revision':revision},'Архивировать',
+                'Снять работу и всю её историю с общего просмотра')
+        else:
+            body+=confirmation(ctx,item,'restore',{'revision':revision},'Восстановить публикацию',
+                'Вернуть сохранённую ревизию и её историю в исходную область доступа')
+        body+='</section>'
+    return shell(ctx,'catalog' if state=='published' else 'mine',body,row['title'])
+
+
+def editor(ctx,db,row,preview_tags=None):
+    item=row['id'];path=f'/research/draft/{item}'
+    preview=preview_tags is not None
+    values=r.tags_for(db,item) if not preview else preview_tags
+    body=f'<a href="/research?tab=drafts">← К черновикам</a><div class="heading-row research-title"><h1>{v.e(row["title"])}</h1><span class="research-state draft">Черновик</span></div>'
+    body+=metadata(row)+f'<p class="muted">Версия черновика: {row["version"]} · Видимость только автору · Базовая ревизия: {row["base_revision"] or "первая публикация"}</p>'
+    if row['scope']=='repository':
+        body+=f'<p class="muted">Репозиторий: <a href="/repo/{v.e(row["repo_owner"])}/{v.e(row["repo_name"])}">{v.e(row["repo_owner"])}/{v.e(row["repo_name"])}</a></p>'
+    if row['published_revision']:
+        body+=f'<a class="button quiet" href="/research/work/{item}">К сохранённой публикации</a>'
+    if preview:
+        body+='<p class="alert">Предпросмотр несохранённых изменений. Публикация не изменена.</p>'
+    if r.may_edit(db,ctx,row):
+        fields=(v.form_input('Название','title',value=row['title'],attrs='required maxlength=120')+
+            f'<label>Аннотация<textarea name="abstract" rows="4" maxlength="600">{v.e(row["abstract"])}</textarea></label>'+
+            f'<label>Категория<select name="category">{options(r.CATEGORIES,row["category"])}</select></label>'+
+            f'<label>Тип материала<select name="kind">{options(r.KINDS,row["kind"])}</select></label>'+
+            v.form_input('Теги через запятую (до 12)','tags',value=', '.join(values),attrs='maxlength=512')+
+            v.form_input('Лицензия / условия','license',value=row['license'],attrs='maxlength=120')+
+            f'<label>Markdown<textarea class="research-source" name="body" rows="18" maxlength="65536" spellcheck="false">\n{v.e(row["body"])}</textarea></label>')
+        help_text=('<details class="markdown-help"><summary>Поддерживаемый Markdown</summary><p># Заголовки, **жирный**, *курсив*, '
+            '`код`, списки, &gt; цитаты, таблицы с разделителями |, блоки из трёх обратных кавычек, '
+            'ссылки [текст](https://...). Источники можно перечислить в тексте. HTML и изображения не загружаются. '
+            'До 64 КиБ UTF-8, 4096 строк, до 4096 символов в строке.</p></details>')
+        body+=f'<form class="stack research-editor" method="post" action="{path}/save">{v.csrf(ctx)}<input type="hidden" name="version" value="{row["version"]}"><input type="hidden" name="base_revision" value="{row["base_revision"] or 0}">{fields}{help_text}<div class="actions"><button type="submit" class="primary">Сохранить черновик</button><button type="submit" class="quiet" formaction="{path}/preview">Предпросмотр</button></div></form>'
+    else:
+        body+='<p class="alert">Нет текущего права записи в репозиторий.</p>'
+    body+='<section class="research-preview"><div class="eyebrow">'+('ПРЕДПРОСМОТР · НЕ СОХРАНЕНО' if preview else 'СОХРАНЁННЫЙ СНИМОК ЧЕРНОВИКА')+'</div><h2>'+v.e(row['title'])+'</h2><div class="research-tags">'+''.join(f'<span class="tag">{v.e(t)}</span>' for t in values)+'</div>'+content(row)+'</section>'
+    if not preview and r.may_edit(db,ctx,row) and row['body'].strip():
+        body+='<section class="research-editor-actions"><h2>Публикация</h2><p class="muted">Будет опубликован только сохранённый снимок выше. Несохранённые поля редактора не войдут в ревизию.</p>'
+        if row['state']=='archived':
+            body+='<p class="alert">Публикация новой ревизии восстановит доступ к работе и её истории.</p>'
+        body+=confirmation(ctx,item,'publish',{'version':row['version'],'base_revision':row['base_revision'] or 0},
+                           'Опубликовать ревизию',f'Подтверждаю публикацию в области «{r.SCOPES[row["scope"]]}»')
+        body+='</section>'
+    return shell(ctx,'drafts',body,row['title'])
+
+
+def history(ctx,row,revisions):
+    item=row['id'];path=f'/research/work/{item}'
+    body=f'<a href="{path}">← К публикации</a><h1>История ревизий</h1><p class="muted">{v.e(row["title"])} · {v.e(r.SCOPES[row["scope"]])}</p>'
+    for rev in revisions:
+        number=rev['revision']
+        body+=f'<article class="discussion-row"><div><h3><a href="{path}/revision/{number}">r{number} · {v.e(rev["title"])}</a></h3><p class="muted">{v.date(rev["created_at"])}'+(' · Текущая' if number==row['published_revision'] else '')+'</p></div>'
+        if number>1:
+            body+=f'<a class="button quiet" href="{path}/compare?from={number-1}&amp;to={number}">Сравнить с r{number-1}</a>'
+        body+='</article>'
+    if len(revisions)>1:
+        choices={str(rev['revision']):f'r{rev["revision"]}' for rev in revisions}
+        body+=f'<form method="get" class="stack" action="{path}/compare"><h2>Сравнить ревизии</h2><label>От<select name="from">{options(choices,str(revisions[-1]["revision"]))}</select></label><label>До<select name="to">{options(choices,str(revisions[0]["revision"]))}</select></label><button type="submit">Сравнить</button></form>'
+    return shell(ctx,'catalog',body,'История ревизий')
+
+
+def compare(ctx,db,left,right):
+    path=f'/research/work/{left["id"]}'
+    a,b=left['revision'],right['revision']
+    body=f'<a href="{path}/history">← История</a><h1>Сравнение r{a} → r{b}</h1><p class="muted">Изменения метаданных и текста</p>'
+    for key,label in (('title','Название'),('abstract','Аннотация'),('license','Лицензия'),('category','Категория'),('kind','Тип')):
+        if left[key]!=right[key]:
+            body+=f'<h3>{label}</h3><div class="research-diff"><pre class="diff-del">− {v.e(left[key])}</pre><pre class="diff-add">+ {v.e(right[key])}</pre></div>'
+    lt,rt=r.tags_for(db,left['id'],a),r.tags_for(db,right['id'],b)
+    if lt!=rt:
+        body+='<h3>Теги</h3><p>'+v.e(', '.join(lt))+' → '+v.e(', '.join(rt))+'</p>'
+    if left['body']==right['body']:
+        body+='<p class="muted">Текст не изменился.</p>'
+    else:
+        old,new=left['body'].split('\n'),right['body'].split('\n')
+        body+='<h2>Изменения текста</h2><div class="research-diff">'
+        if len(old)+len(new)>2000:
+            # Граница сложности SequenceMatcher. Полные снимки всегда доступны.
+            body+=f'<p>Большой материал: сравните полные снимки.</p><div class="actions"><a href="{path}/revision/{a}">r{a}</a><a href="{path}/revision/{b}">r{b}</a></div>'
+        else:
+            for line in difflib.unified_diff(old,new,fromfile=f'r{a}',tofile=f'r{b}',lineterm=''):
+                cls='diff-add' if line.startswith('+') else 'diff-del' if line.startswith('-') else 'diff-context'
+                body+=f'<pre class="{cls}">{v.e(line)}</pre>'
+        body+='</div>'
+    return shell(ctx,'catalog',body,'Сравнение ревизий')
 
 
 def notes(ctx,db,query):

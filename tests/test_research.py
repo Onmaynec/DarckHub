@@ -48,7 +48,7 @@ class ResearchTests(unittest.TestCase):
         return self.post(client or self.alice,'/research/new',form)
 
     def publish_fixture(self,title,scope='public',repo_id=None,author=None,state='published',hidden=0,kind='article',category='development',when=NOW):
-        # Только фикстура тестов. Релиз 01–02 не содержит операции публикации.
+        # Фикстура для изолированных тестов каталога и области доступа.
         with self.app.storage.connect() as db:
             item=db.execute('INSERT INTO research_publications(author_id,scope,repo_id,hidden,created_at,updated_at) VALUES (?,?,?,?,?,?)',
                             (author or self.a,scope,repo_id,hidden,when,when)).lastrowid
@@ -215,6 +215,191 @@ class ResearchTests(unittest.TestCase):
             comment=db.execute('INSERT INTO research_comments(publication_id,revision,author_id,body,created_at) VALUES (?,1,?,?,?)',(first,self.b,'ok',NOW)).lastrowid
             with self.assertRaises(sqlite3.IntegrityError):
                 db.execute('INSERT INTO research_reports(reporter_id,publication_id,comment_id,reason,created_at) VALUES (?,?,?,?,?)',(self.b,second,comment,'scope',NOW))
+
+
+    def editor_payload(self,version=1,base=0,**changes):
+        data={'version':version,'base_revision':base,'title':'Technical report',
+              'abstract':'Test abstract','kind':'report','category':'engineering',
+              'body':'# Method\n\nOld text <script>\n\n```c\nreturn 1;\n```',
+              'tags':'SQLite, C, sqlite','license':'CC BY 4.0'}
+        data.update(changes)
+        return data
+
+    def test_publication_full_lifecycle_and_preview(self):
+        path=self.make_draft(title='Initial draft');item=int(path.rsplit('/',1)[1])
+        work=f'/research/work/{item}'
+        payload=self.editor_payload()
+        preview=self.alice.request(path+'/preview','POST',payload)
+        self.assertEqual(preview['status'],200)
+        self.assertIn('Предпросмотр несохранённых изменений',preview['body'])
+        from darckhub import markdown
+        self.assertIn(markdown.render(payload['body']),preview['body'])
+        self.assertNotIn('Опубликовать ревизию',preview['body'])
+        self.assertIn('Initial draft',self.get(self.alice,path))
+        self.get(self.guest,work,404)
+        self.post(self.alice,path+'/save',payload)
+        self.assertIn('Версия черновика: 2',self.get(self.alice,path))
+        self.post(self.alice,path+'/save',payload,409)
+        self.post(self.alice,work+'/publish',{'version':2,'base_revision':0},400)
+        self.post(self.alice,work+'/publish',{'version':1,'base_revision':0,'confirm':'yes'},409)
+        self.get(self.guest,work,404)
+        self.post(self.alice,work+'/publish',{'version':2,'base_revision':0,'confirm':'yes'})
+        public=self.get(self.guest,work)
+        self.assertIn('Technical report',public)
+        self.assertIn(markdown.render(payload['body']),public)
+        self.assertIn('Old text &lt;script&gt;',public)
+        self.assertIn('CC BY 4.0',public)
+        self.assertIn('<span class="tag">sqlite</span>',public)
+        self.assertNotIn('<script>',public)
+        self.assertIn('Technical report',self.get(self.guest,'/research'))
+        self.get(self.alice,path,404)
+        self.post(self.alice,work+'/publish',{'version':2,'base_revision':0,'confirm':'yes'},409)
+        download=self.guest.request(work+'/revision/1/download')
+        self.assertEqual(download['status'],200)
+        self.assertEqual(download['body'],payload['body'])
+        self.assertEqual(download['headers']['Content-Type'],'text/plain; charset=utf-8')
+        self.assertEqual(download['headers']['Content-Disposition'],f'attachment; filename="research-{item}-r1.md"')
+        self.assertEqual(download['headers']['X-Content-Type-Options'],'nosniff')
+        self.assertIn("script-src 'none'",download['headers']['Content-Security-Policy'])
+        self.post(self.alice,work+'/edit',{'revision':1})
+        copy=self.get(self.alice,path)
+        self.assertIn('CC BY 4.0',copy)
+        self.assertIn('c, sqlite',copy)
+        self.post(self.alice,work+'/edit',{'revision':1},409)
+        self.post(self.alice,path+'/save',self.editor_payload(base=1,title='Updated report',body='New text <img>',tags='new'))
+        self.assertNotIn('Updated report',self.get(self.guest,work))
+        self.assertNotIn('Updated report',self.get(self.guest,work+'/history'))
+        self.get(self.guest,work+'/revision/2',404)
+        self.get(self.bob,path,404)
+        self.post(self.alice,work+'/publish',{'version':2,'base_revision':0,'confirm':'yes'},409)
+        self.post(self.alice,work+'/publish',{'version':2,'base_revision':1,'confirm':'yes'})
+        self.assertIn('Updated report',self.get(self.guest,work))
+        old=self.get(self.guest,work+'/revision/1')
+        self.assertIn('Technical report',old)
+        self.assertIn('sqlite',old)
+        self.assertNotIn('<span class="tag">new</span>',old)
+        self.assertIn('r1 · Technical report',self.get(self.guest,work+'/history'))
+        diff=self.get(self.guest,work+'/compare?from=1&to=2')
+        self.assertIn('Old text &lt;script&gt;',diff)
+        self.assertIn('New text &lt;img&gt;',diff)
+        self.assertIn('diff-add',diff)
+        self.assertNotIn('<script>',diff)
+        self.post(self.alice,work+'/archive',{'revision':1,'confirm':'yes'},409)
+        self.post(self.alice,work+'/archive',{'revision':2,'confirm':'yes'})
+        for suffix in ('','/history','/revision/1','/revision/2/download','/compare?from=1&to=2'):
+            self.get(self.guest,work+suffix,404)
+            self.get(self.bob,work+suffix,404)
+            self.get(self.alice,work+suffix)
+        self.assertNotIn('Updated report',self.get(self.guest,'/research'))
+        self.post(self.alice,work+'/restore',{'revision':2,'confirm':'yes'})
+        self.assertIn('Updated report',self.get(self.guest,work))
+        with self.app.storage.connect() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM research_revisions WHERE publication_id=?',(item,)).fetchone()[0],2)
+            self.assertFalse(db.execute('PRAGMA foreign_key_check').fetchall())
+
+    def test_publication_acl_mutations_and_revoke(self):
+        repo=self.repo('research-private','private')
+        with self.app.storage.connect() as db:
+            db.execute('INSERT INTO repo_members VALUES (?,?,?,?)',(repo,self.b,'contributor',NOW))
+        path=self.make_draft(self.bob,scope='repository',repo_id=repo,title='Private publication')
+        item=int(path.rsplit('/',1)[1]);work=f'/research/work/{item}'
+        self.post(self.alice,path+'/save',self.editor_payload(),404)
+        self.post(self.bob,path+'/save',self.editor_payload(title='Private publication'))
+        self.post(self.bob,work+'/publish',{'version':2,'base_revision':0,'confirm':'yes'})
+        self.assertIn('Private publication',self.get(self.alice,work))
+        for suffix in ('','/history','/revision/1','/revision/1/download','/compare?from=1&to=1'):
+            self.get(self.guest,work+suffix,404)
+            self.get(self.carol,work+suffix,404)
+        self.post(self.alice,work+'/edit',{'revision':1},404)
+        self.post(self.bob,work+'/edit',{'revision':1})
+        with self.app.storage.connect() as db:
+            db.execute("UPDATE repo_members SET role='reader' WHERE repo_id=? AND user_id=?",(repo,self.b))
+        self.get(self.bob,path)
+        self.post(self.bob,path+'/save',self.editor_payload(base=1),404)
+        self.post(self.bob,work+'/publish',{'version':1,'base_revision':1,'confirm':'yes'},404)
+        self.post(self.bob,work+'/archive',{'revision':1,'confirm':'yes'},404)
+        with self.app.storage.connect() as db:
+            db.execute('DELETE FROM repo_members WHERE repo_id=? AND user_id=?',(repo,self.b))
+            db.execute('UPDATE users SET admin=1 WHERE id=?',(self.c,))
+        for suffix in ('','/history','/revision/1','/revision/1/download','/compare?from=1&to=1'):
+            self.get(self.bob,work+suffix,404)
+            self.get(self.carol,work+suffix,404)
+        self.get(self.bob,path,404)
+
+    def test_publication_validation_csrf_and_rollback(self):
+        path=self.make_draft(scope='personal');item=int(path.rsplit('/',1)[1])
+        work=f'/research/work/{item}'
+        for changes in ({'title':''},{'kind':'bad'},{'license':'X'*121},{'tags':'z'*33},{'tags':','.join('tag'+str(n) for n in range(13))},{'body':'x\x00y'}):
+            self.post(self.alice,path+'/save',self.editor_payload(**changes),400)
+        for body in ('😀'*4096+'\n'+('😀'*4096+'\n')*3,'x'*4097,'\n'*4096):
+            self.post(self.alice,path+'/save',self.editor_payload(body=body),413)
+        self.assertEqual(self.alice.request(path+'/save','POST',self.editor_payload(),use_csrf=False)['status'],403)
+        self.post(self.alice,work+'/publish',{'version':1,'base_revision':0,'confirm':'yes'},400)
+        # Клиент не может изменить область/репозиторий через редактор.
+        self.post(self.alice,path+'/save',self.editor_payload(scope='public',repo_id=999))
+        self.post(self.alice,work+'/publish',{'version':2,'base_revision':0,'confirm':'yes'},303)
+        self.get(self.guest,work,404)
+        self.post(self.alice,work+'/edit',{'revision':1})
+        self.post(self.alice,path+'/save',self.editor_payload(base=1,body='New version'))
+        # Ошибка после вставки снимка должна откатить все таблицы, включая теги.
+        with self.app.storage.connect() as db:
+            db.execute("""CREATE TRIGGER test_fail_publish BEFORE UPDATE OF published_revision ON research_publications
+                BEGIN SELECT RAISE(ABORT,'test rollback'); END""")
+        self.post(self.alice,work+'/publish',{'version':2,'base_revision':1,'confirm':'yes'},500)
+        with self.app.storage.connect() as db:
+            self.assertEqual(db.execute('SELECT published_revision FROM research_publications WHERE id=?',(item,)).fetchone()[0],1)
+            self.assertEqual(db.execute('SELECT count(*) FROM research_revisions WHERE publication_id=?',(item,)).fetchone()[0],1)
+            self.assertEqual(db.execute('SELECT version FROM research_drafts WHERE publication_id=?',(item,)).fetchone()[0],2)
+            db.execute('DROP TRIGGER test_fail_publish')
+            db.execute('UPDATE research_publications SET hidden=1 WHERE id=?',(item,))
+        for suffix in ('','/history','/revision/1/download','/compare?from=1&to=1'):
+            self.get(self.alice,work+suffix,404)
+        self.get(self.alice,path,404)
+        self.post(self.alice,work+'/publish',{'version':2,'base_revision':1,'confirm':'yes'},404)
+
+    def test_parallel_saves_only_one_wins(self):
+        from concurrent.futures import ThreadPoolExecutor
+        path=self.make_draft()
+        def save(title):
+            client=Client(self.app)
+            client.cookie,client.csrf=self.alice.cookie,self.alice.csrf
+            return client.request(path+'/save','POST',self.editor_payload(title=title))['status']
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            result=list(pool.map(save,('Parallel A','Parallel B')))
+        self.assertEqual(sorted(result),[303,409])
+        self.assertIn('Версия черновика: 2',self.get(self.alice,path))
+
+    def test_parallel_publications_only_one_snapshot(self):
+        from concurrent.futures import ThreadPoolExecutor
+        path=self.make_draft()
+        item=int(path.rsplit('/',1)[1])
+        work=f'/research/work/{item}'
+        self.post(self.alice,path+'/save',self.editor_payload())
+        def publish(_):
+            client=Client(self.app)
+            client.cookie,client.csrf=self.alice.cookie,self.alice.csrf
+            return client.request(work+'/publish','POST',{'version':2,'base_revision':0,'confirm':'yes'})['status']
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            result=list(pool.map(publish,range(2)))
+        self.assertEqual(sorted(result),[303,409])
+        with self.app.storage.connect() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM research_revisions WHERE publication_id=?',(item,)).fetchone()[0],1)
+            self.assertEqual(db.execute('SELECT count(*) FROM research_drafts WHERE publication_id=?',(item,)).fetchone()[0],0)
+
+    def test_diff_limits_and_revision_ids(self):
+        path=self.make_draft()
+        work='/research/work/'+path.rsplit('/',1)[1]
+        self.post(self.alice,path+'/save',self.editor_payload(body='x\n'*1001))
+        self.post(self.alice,work+'/publish',{'version':2,'base_revision':0,'confirm':'yes'})
+        self.post(self.alice,work+'/edit',{'revision':1})
+        self.post(self.alice,path+'/save',self.editor_payload(base=1,body='y\n'*1001))
+        self.post(self.alice,work+'/publish',{'version':2,'base_revision':1,'confirm':'yes'})
+        self.assertIn('Большой материал',self.get(self.guest,work+'/compare?from=1&to=2'))
+        self.get(self.guest,work+'/revision/999',404)
+        self.get(self.guest,work+'/compare?from=1&to=999',404)
+        self.get(self.guest,work+'/revision/1/download/invalid',404)
+        self.get(self.guest,work+'/revision/-1',404)
+        self.get(self.guest,work+'/compare?from=foo&to=1',404)
 
 
 class ResearchMigrationTests(unittest.TestCase):

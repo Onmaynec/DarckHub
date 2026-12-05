@@ -166,7 +166,7 @@ def main():
                     draft_form.locator('select[name=kind]').select_option('experiment')
                     draft_form.locator('select[name=scope]').select_option('public')
                     draft_form.locator('button').click()
-                    assert page.get_by_role('heading',name='Проверка Research Hub').is_visible()
+                    assert page.get_by_role('heading',name='Проверка Research Hub',level=1).is_visible()
                     draft_url=page.url
                     isolated=browser.new_context(java_script_enabled=False)
                     outsider=isolated.new_page()
@@ -181,6 +181,50 @@ def main():
                     page.goto(base+'/research?tab=drafts')
                     assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
                     page.screenshot(path=str(output/'research-mobile.png'),full_page=True)
+                    page.set_viewport_size({'width':1440,'height':900})
+
+                    # B: Markdown, предпросмотр, явное сохранение и публикация.
+                    page.goto(draft_url)
+                    page.locator('textarea[name=body]').fill('# Методика\n\n**Результат:** 42\n\n```c\nreturn 42;\n```')
+                    page.locator('input[name=tags]').fill('C, Test')
+                    page.get_by_role('button',name='Предпросмотр').click()
+                    assert page.get_by_text('Предпросмотр несохранённых изменений.').is_visible()
+                    assert page.locator('.markdown-body h2').get_by_text('Методика').is_visible()
+                    page.screenshot(path=str(output/'research-preview.png'),full_page=True)
+                    page.get_by_role('button',name='Сохранить черновик').click()
+                    assert page.get_by_text('Версия черновика: 2',exact=False).is_visible()
+                    page.screenshot(path=str(output/'research-editor.png'),full_page=True)
+                    page.locator('form[action$="/publish"] input[name=confirm]').check()
+                    page.get_by_role('button',name='Опубликовать ревизию').click()
+                    work_url=page.url
+                    isolated=browser.new_context(java_script_enabled=False)
+                    outsider=isolated.new_page()
+                    assert outsider.goto(work_url).status==200
+                    assert outsider.locator('.markdown-body strong').get_by_text('Результат:').is_visible()
+                    page.get_by_role('button',name='Создать черновик новой ревизии').click()
+                    page.locator('textarea[name=body]').fill('# Методика\n\nОбновлённый результат: 43')
+                    page.get_by_role('button',name='Сохранить черновик').click()
+                    outsider.goto(work_url)
+                    assert outsider.get_by_text('Обновлённый результат: 43').count()==0
+                    page.locator('form[action$="/publish"] input[name=confirm]').check()
+                    page.get_by_role('button',name='Опубликовать ревизию').click()
+                    page.get_by_role('link',name='История',exact=True).click()
+                    assert page.get_by_role('heading',name='История ревизий').is_visible()
+                    page.get_by_role('link',name='Сравнить с r1').click()
+                    assert page.get_by_role('heading',name='Сравнение r1 → r2').is_visible()
+                    page.screenshot(path=str(output/'research-diff.png'),full_page=True)
+                    page.set_viewport_size({'width':390,'height':844})
+                    page.goto(work_url)
+                    assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
+                    page.screenshot(path=str(output/'research-publication-mobile.png'),full_page=True)
+                    page.locator('form[action$="/archive"] input[name=confirm]').check()
+                    page.get_by_role('button',name='Архивировать',exact=True).click()
+                    assert outsider.goto(work_url+'/revision/1').status==404
+                    assert outsider.goto(work_url+'/history').status==404
+                    page.locator('form[action$="/restore"] input[name=confirm]').check()
+                    page.get_by_role('button',name='Восстановить публикацию').click()
+                    assert outsider.goto(work_url).status==200
+                    isolated.close()
                     page.set_viewport_size({'width':1440,'height':900})
 
                     page.goto(base+'/')

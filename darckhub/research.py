@@ -1,14 +1,13 @@
 """Доменная модель Research: область доступа до фильтров, подсчётов и деталей.
 
-Этапы 01–02: индекс опубликованных снимков, создание карточки черновика,
-личное рабочее пространство. Публикация и редактирование ревизий — этап 03.
+Индекс опубликованных снимков, личные черновики, редактор и история ревизий.
 """
 import re
 import time
 from datetime import date, datetime, timedelta, timezone
 
 from .access import repository_read_sql, role_for
-from .collaboration import fail, field, identifier, value
+from .collaboration import CollaborationError, fail, field, identifier, value
 from .security import consume_attempt
 
 CATEGORIES = {
@@ -157,7 +156,7 @@ def draft_detail(db,ctx,item):
     if user_id is None:
         fail('Материал не найден','404 Not Found')
     access,args=accessible_sql(user_id)
-    row=db.execute('SELECT '+FIELDS+',v.body,v.version,v.updated_at display_at'+DRAFT+
+    row=db.execute('SELECT '+FIELDS+',v.body,v.version,v.base_revision,v.updated_at display_at'+DRAFT+
                    ' WHERE p.id=? AND p.hidden=0 AND p.author_id=? AND '+access,
                    [item,user_id,*args]).fetchone()
     if not row:
@@ -189,6 +188,8 @@ def create_draft(db,ctx,form):
     elif raw_repo:
         fail('Для личной или публичной работы не выбирайте репозиторий')
     title=field(form,'title',120);abstract=field(form,'abstract',600,False)
+    if any(ord(ch)<32 and ch not in '\n\t' or ord(ch)==127 for ch in title+abstract):
+        fail('Недопустимый управляющий символ')
     if db.execute('SELECT count(*) FROM research_publications WHERE author_id=?',(user_id,)).fetchone()[0]>=500:
         fail('Лимит: 500 исследовательских работ','409 Conflict')
     if not consume_attempt(db,f'research:{user_id}',60,600):
@@ -240,3 +241,170 @@ def note_detail(db,ctx,item):
     row=db.execute('SELECT id,title,body,updated_at,archived FROM research_notes WHERE id=? AND owner_id=?',(item,user_id)).fetchone()
     if not row: fail('Заметка не найдена','404 Not Found')
     return row
+
+
+# Publication Engine. Все операции записи вызываются в BEGIN IMMEDIATE;
+# read routes используют единый снимок SQLite для проверки области и чтения.
+MAX_REVISIONS=100
+
+
+def may_edit(db,ctx,row):
+    if uid(ctx)!=row['author_id']:
+        return False
+    if row['scope']!='repository':
+        return True
+    repo=db.execute('SELECT * FROM repositories WHERE id=?',(row['repo_id'],)).fetchone()
+    return bool(repo and role_for(db,repo,uid(ctx)) in ('owner','contributor'))
+
+
+def require_edit(db,ctx,row):
+    if not may_edit(db,ctx,row):
+        fail('Материал не найден или недоступен для записи','404 Not Found')
+
+
+def action_limit(db,ctx):
+    if not consume_attempt(db,f'research-edit:{require(ctx)}',120,600):
+        fail('Слишком много действий, повторите позже','429 Too Many Requests')
+
+
+def expected(form,key,allow_zero=False):
+    raw=value(form,key)
+    if not raw.isascii() or not raw.isdigit() or not 1<=len(raw)<=12:
+        fail('Некорректная версия')
+    number=int(raw)
+    if number==0 and not allow_zero:
+        fail('Некорректная версия')
+    return number
+
+
+def checked_draft(db,ctx,item,form):
+    try:
+        row=draft_detail(db,ctx,item)
+    except CollaborationError as exc:
+        if exc.status!='404 Not Found':
+            raise
+        # Повторный POST после публикации: только автору с актуальными
+        # правами показываем конфликт, остальным по-прежнему 404.
+        current=published_detail(db,ctx,item)
+        require_edit(db,ctx,current)
+        fail('Черновик уже опубликован или отсутствует','409 Conflict')
+    require_edit(db,ctx,row)
+    if (expected(form,'version')!=row['version'] or
+        expected(form,'base_revision',True)!=(row['base_revision'] or 0) or
+        row['base_revision']!=row['published_revision']):
+        fail('Черновик изменился. Откройте актуальную версию, чтобы не потерять изменения.','409 Conflict')
+    return row
+
+
+def tags_for(db,item,revision=None):
+    if revision is None:
+        rows=db.execute('SELECT tag FROM research_draft_tags WHERE publication_id=? ORDER BY tag LIMIT 12',(item,))
+    else:
+        rows=db.execute('SELECT tag FROM research_revision_tags WHERE publication_id=? AND revision=? ORDER BY tag LIMIT 12',(item,revision))
+    return [row['tag'] for row in rows]
+
+
+def editor_fields(form):
+    from . import markdown
+    data={name:field(form,name,limit,required) for name,limit,required in (
+        ('title',120,True),('abstract',600,False),('license',120,False))}
+    data.update(category=value(form,'category'),kind=value(form,'kind'),body=markdown.normalized(value(form,'body')))
+    if data['category'] not in CATEGORIES or data['kind'] not in KINDS:
+        fail('Проверьте тип и категорию')
+    if not markdown.valid_text(data['body']):
+        fail('Текст: до 64 КиБ UTF-8, 4096 строк, до 4096 символов в строке','413 Payload Too Large')
+    if any(ord(ch)<32 and ch not in '\n\t' or ord(ch)==127 for name in ('title','abstract','license','body') for ch in data[name]):
+        fail('Недопустимый управляющий символ')
+    raw=value(form,'tags')
+    if len(raw)>512:
+        fail('Теги: максимум 12, до 32 символов каждый')
+    tags=sorted({tag.strip().casefold() for tag in raw.split(',') if tag.strip()})
+    if len(tags)>12 or any(len(tag)>32 or any(ord(ch)<32 or ord(ch)==127 for ch in tag) for tag in tags):
+        fail('Теги: максимум 12, до 32 символов каждый')
+    return data,tags
+
+
+def edit_draft(db,ctx,item,form,save):
+    row=checked_draft(db,ctx,item,form)
+    data,tags=editor_fields(form)
+    action_limit(db,ctx)
+    if not save:
+        return {**dict(row),**data},tags
+    now=int(time.time())
+    updated=db.execute("""UPDATE research_drafts SET title=?,abstract=?,category=?,kind=?,body=?,license=?,
+        version=version+1,updated_at=? WHERE publication_id=? AND version=? AND base_revision IS ?""",
+        (data['title'],data['abstract'],data['category'],data['kind'],data['body'],data['license'],
+         now,item,row['version'],row['base_revision']))
+    if updated.rowcount!=1:
+        fail('Черновик изменился','409 Conflict')
+    db.execute('DELETE FROM research_draft_tags WHERE publication_id=?',(item,))
+    db.executemany('INSERT INTO research_draft_tags(publication_id,tag) VALUES (?,?)',[(item,t) for t in tags])
+    return None
+
+
+def start_revision(db,ctx,item,form):
+    row=published_detail(db,ctx,item)
+    require_edit(db,ctx,row)
+    if expected(form,'revision')!=row['published_revision']:
+        fail('Опубликованная ревизия изменилась','409 Conflict')
+    if row['published_revision']>=MAX_REVISIONS:
+        fail('Достигнут лимит ревизий','409 Conflict')
+    if db.execute('SELECT 1 FROM research_drafts WHERE publication_id=?',(item,)).fetchone():
+        fail('Уже существует черновик этой работы','409 Conflict')
+    action_limit(db,ctx)
+    db.execute("""INSERT INTO research_drafts(publication_id,base_revision,title,abstract,category,kind,body,license,updated_at)
+        SELECT publication_id,revision,title,abstract,category,kind,body,license,?
+        FROM research_revisions WHERE publication_id=? AND revision=?""",(int(time.time()),item,row['published_revision']))
+    db.execute("""INSERT INTO research_draft_tags(publication_id,tag)
+        SELECT publication_id,tag FROM research_revision_tags WHERE publication_id=? AND revision=?""",(item,row['published_revision']))
+
+
+def publish(db,ctx,item,form):
+    row=checked_draft(db,ctx,item,form)
+    if value(form,'confirm')!='yes':
+        fail('Подтвердите публикацию сохранённого черновика')
+    if not row['body'].strip():
+        fail('Перед публикацией добавьте содержание')
+    revision=(row['published_revision'] or 0)+1
+    if revision>MAX_REVISIONS:
+        fail('Достигнут лимит ревизий','409 Conflict')
+    action_limit(db,ctx)
+    now=int(time.time())
+    db.execute("""INSERT INTO research_revisions(publication_id,revision,title,abstract,category,kind,body,license,created_at)
+        SELECT publication_id,?,title,abstract,category,kind,body,license,? FROM research_drafts WHERE publication_id=?""",
+        (revision,now,item))
+    db.execute("""INSERT INTO research_revision_tags(publication_id,revision,tag)
+        SELECT publication_id,?,tag FROM research_draft_tags WHERE publication_id=?""",(revision,item))
+    db.execute("UPDATE research_publications SET state='published',published_revision=?,updated_at=? WHERE id=?",(revision,now,item))
+    db.execute('DELETE FROM research_drafts WHERE publication_id=?',(item,))
+    return revision
+
+
+def change_state(db,ctx,item,form,action):
+    row=published_detail(db,ctx,item)
+    require_edit(db,ctx,row)
+    before,after={'archive':('published','archived'),'restore':('archived','published')}[action]
+    if value(form,'confirm')!='yes':
+        fail('Подтвердите изменение статуса')
+    if row['state']!=before or expected(form,'revision')!=row['published_revision']:
+        fail('Состояние материала изменилось','409 Conflict')
+    action_limit(db,ctx)
+    db.execute('UPDATE research_publications SET state=?,updated_at=? WHERE id=?',(after,int(time.time()),item))
+
+
+def revision_detail(db,ctx,item,revision):
+    current=published_detail(db,ctx,item)
+    row=db.execute('SELECT * FROM research_revisions WHERE publication_id=? AND revision=? AND revision<=?',
+                   (item,revision,current['published_revision'])).fetchone()
+    if not row:
+        fail('Ревизия не найдена','404 Not Found')
+    # Область/статус всегда текущие; контент исключительно выбранной ревизии.
+    return {**dict(current),**{key:row[key] for key in ('title','abstract','category','kind','body','license')},
+            'revision':row['revision'],'display_at':row['created_at']}
+
+
+def history(db,ctx,item):
+    row=published_detail(db,ctx,item)
+    revisions=db.execute('SELECT revision,title,created_at FROM research_revisions WHERE publication_id=? AND revision<=? ORDER BY revision DESC LIMIT ?',
+                         (item,row['published_revision'],MAX_REVISIONS)).fetchall()
+    return row,revisions

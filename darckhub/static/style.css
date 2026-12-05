@@ -72,3 +72,35 @@
     .research-panel { padding:14px; }
     .research-filters { grid-template-columns:minmax(0,1fr); }
 }
+
+/* Research Publication Engine: редактор и ограниченный Markdown без JavaScript. */
+.research-editor,.research-preview,.research-editor-actions { min-width:0; margin-top:20px; padding:16px; border:1px solid var(--border); border-radius:var(--radius); background:var(--raised); }
+.research-editor .research-source { font-family:var(--mono); line-height:1.55; min-height:260px; resize:vertical; white-space:pre-wrap; overflow-wrap:anywhere; }
+.research-editor-actions .choice { align-items:flex-start; }
+.research-preview,.research-tools,.markdown-help,.research-diff { overflow-wrap:anywhere; }
+.markdown-help { border:1px solid var(--border); border-radius:6px; padding:12px; }
+.markdown-help summary { cursor:pointer; color:var(--muted); }
+.markdown-body { min-width:0; overflow-wrap:anywhere; line-height:1.65; }
+.markdown-body h2,.markdown-body h3,.markdown-body h4,.markdown-body h5,.markdown-body h6 { margin:20px 0 10px; }
+.markdown-body ul,.markdown-body ol { padding-left:1.6rem; }
+.markdown-body blockquote { margin:12px 0; border-left:3px solid var(--crimson); padding:8px 14px; color:var(--muted); background:var(--canvas); }
+.markdown-body code { font-family:var(--mono); background:var(--canvas); border-radius:4px; padding:2px 4px; }
+.external-mark { font-size:11px; color:var(--muted); }
+.md-code { margin:14px 0; min-width:0; border:1px solid var(--border); border-radius:6px; overflow:hidden; background:var(--canvas); }
+.md-code-label { padding:6px 12px; color:var(--muted); border-bottom:1px solid var(--border); font:12px var(--mono); }
+.md-code pre { margin:0; padding:14px; max-height:62vh; overflow:auto; white-space:pre; }
+.md-code pre code { padding:0; background:none; }
+.md-table-scroll { max-width:100%; overflow:auto; margin:12px 0; }
+.md-table-scroll table { border-collapse:collapse; width:100%; }
+.md-table-scroll th,.md-table-scroll td { border:1px solid var(--border); padding:8px 12px; text-align:left; }
+.md-table-scroll th { background:var(--raised); }
+.research-diff { background:var(--canvas); border:1px solid var(--border); border-radius:6px; max-height:65vh; overflow:auto; }
+.research-diff pre { padding:3px 10px; margin:0; white-space:pre-wrap; overflow-wrap:anywhere; }
+.research-diff .diff-add { background:#173828; color:#a0e2ba; }
+.research-diff .diff-del { background:#43212b; color:#ffb6c4; }
+@media(max-width:600px) {
+    .research-editor,.research-preview,.research-editor-actions { padding:10px; }
+    .research-editor .actions { flex-wrap:wrap; }
+}
+
+.research-panel .button,.research-panel button { max-width:100%; white-space:normal; overflow-wrap:anywhere; }

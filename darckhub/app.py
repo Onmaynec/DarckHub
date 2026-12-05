@@ -405,6 +405,8 @@ class Application:
         raise HTTPError('404 Not Found','Страница не найдена')
 
     def research_route(self,ctx,db,method,path,query,form):
+        # Проверки ACL, CAS и чтение/изменения образуют целостный снимок.
+        db.execute('BEGIN IMMEDIATE' if method=='POST' else 'BEGIN')
         if path=='/research' and method=='GET':
             tab=first(query,'tab','catalog')
             if tab not in research_ui.TABS:
@@ -425,6 +427,40 @@ class Application:
             research.set_bookmark(db,ctx,item,first(form,'enabled'))
             return Response.redirect('/research?tab=bookmarks')
         parts=path.split('/')
+        if len(parts)>=5 and parts[2] in ('work','draft'):
+            item=c.identifier(parts[3])
+            action=parts[4]
+            if parts[2]=='draft' and len(parts)==5 and method=='POST' and action in ('save','preview'):
+                preview=research.edit_draft(db,ctx,item,form,save=action=='save')
+                if action=='preview':
+                    return research_ui.editor(ctx,db,*preview)
+                return Response.redirect(f'/research/draft/{item}')
+            if parts[2]=='work':
+                if len(parts)==5 and method=='POST':
+                    if action=='edit':
+                        research.start_revision(db,ctx,item,form)
+                        return Response.redirect(f'/research/draft/{item}')
+                    if action=='publish':
+                        research.publish(db,ctx,item,form)
+                        return Response.redirect(f'/research/work/{item}')
+                    if action in ('archive','restore'):
+                        research.change_state(db,ctx,item,form,action)
+                        return Response.redirect(f'/research/work/{item}')
+                if method=='GET':
+                    if len(parts)==5 and action=='history':
+                        return research_ui.history(ctx,*research.history(db,ctx,item))
+                    if len(parts)==5 and action=='compare':
+                        left=research.revision_detail(db,ctx,item,c.identifier(first(query,'from')))
+                        right=research.revision_detail(db,ctx,item,c.identifier(first(query,'to')))
+                        return research_ui.compare(ctx,db,left,right)
+                    if len(parts) in (6,7) and action=='revision':
+                        revision=c.identifier(parts[5])
+                        row=research.revision_detail(db,ctx,item,revision)
+                        if len(parts)==6:
+                            return research_ui.detail(ctx,db,row)
+                        if parts[6]=='download':
+                            return Response(row['body'],mime='text/plain; charset=utf-8',
+                                headers=(('Content-Disposition',f'attachment; filename="research-{item}-r{revision}.md"'),))
         if len(parts)==4 and method=='GET':
             item=c.identifier(parts[3])
             if parts[2]=='work':

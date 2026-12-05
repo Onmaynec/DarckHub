@@ -182,7 +182,7 @@ class AccountMigrationTests(unittest.TestCase):
             app=Application(root)
             self.assertEqual(app.git.head(sid),head)
             with app.storage.connect() as db:
-                self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0],4)
+                self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0],research_schema.SCHEMA_VERSION)
                 self.assertEqual([tuple(r) for r in db.execute('SELECT * FROM users')],before)
                 self.assertFalse(db.execute('PRAGMA foreign_key_check').fetchall())
                 self.assertEqual(db.execute('PRAGMA integrity_check').fetchone()[0],'ok')

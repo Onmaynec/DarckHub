@@ -1,5 +1,5 @@
 """Добавочная схема Research Workspace (версии 1–3)."""
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 TABLES = {
     'research_publications', 'research_revisions', 'research_drafts',
     'research_revision_tags', 'research_draft_tags', 'research_sources', 'research_git_links',

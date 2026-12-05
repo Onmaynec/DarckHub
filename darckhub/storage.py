@@ -187,7 +187,7 @@ class Storage:
             if version > research_schema.SCHEMA_VERSION or version < 0:
                 raise sqlite3.DatabaseError('Версия схемы не поддерживается; не изменяйте базу')
             execute_schema(db, SCHEMA)  # прежние добавочные таблицы v0.1–v0.4
-            migrations = {1: research_schema.SCHEMA}
+            migrations = {1: research_schema.SCHEMA, 2: research_schema.MIGRATION_2}
             for target in range(version+1,research_schema.SCHEMA_VERSION+1):
                 if target not in migrations:
                     raise sqlite3.DatabaseError('Отсутствует обязательная миграция')
@@ -196,8 +196,10 @@ class Storage:
             # При повторном запуске не пересоздаём отсутствующие таблицы Research:
             # повреждённое хранилище должно восстанавливаться из резервной копии.
             tables={row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            revision_trigger=db.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='research_revision_immutable'").fetchone()
-            if not research_schema.TABLES.issubset(tables) or not revision_trigger:
+            triggers={row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
+            note_columns={row['name'] for row in db.execute("PRAGMA table_info(research_notes)")}
+            if (not research_schema.TABLES.issubset(tables) or not research_schema.TRIGGERS.issubset(triggers)
+                    or 'version' not in note_columns):
                 raise sqlite3.DatabaseError('Не найдена схема Research; восстановите резервную копию')
 
     @contextlib.contextmanager

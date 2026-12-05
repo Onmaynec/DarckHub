@@ -440,7 +440,7 @@ class ResearchMigrationTests(unittest.TestCase):
             self.assertEqual(app.git.head(sid),head);self.assertEqual(len(app.git.history(sid)),2)
             self.assertEqual(app.git.read(sid,'doc.txt'),'Retained history')
             with app.storage.connect() as db:
-                self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0],1)
+                self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0],research_schema.SCHEMA_VERSION)
                 self.assertFalse(db.execute('PRAGMA foreign_key_check').fetchall())
                 tables={x[0] for x in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 self.assertTrue(research_schema.TABLES.issubset(tables))
@@ -475,5 +475,5 @@ class ResearchMigrationTests(unittest.TestCase):
                 db.execute('DROP TRIGGER research_revision_immutable')
             with self.assertRaises(sqlite3.DatabaseError): Storage(root)
             with closing(sqlite3.connect(root/'darckhub.sqlite3')) as db, db:
-                self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0],1)
+                self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0],research_schema.SCHEMA_VERSION)
                 self.assertFalse(db.execute("SELECT 1 FROM sqlite_master WHERE name='research_revision_immutable'").fetchone())

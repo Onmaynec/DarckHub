@@ -104,3 +104,17 @@
 }
 
 .research-panel .button,.research-panel button { max-width:100%; white-space:normal; overflow-wrap:anywhere; }
+
+/* Documentation and personal workspace. */
+.wiki-tree { list-style:none; margin:8px 0; padding-left:12px; border-left:1px solid var(--border); overflow-wrap:anywhere; }
+.wiki-tree li { margin:7px 0; }
+.wiki-tree a,.markdown-body a { color:var(--hover); text-decoration:underline; text-underline-offset:2px; }
+.wiki-tree .wiki-tree { margin-left:3px; }
+.md-checklist { list-style:none; }
+.md-checklist .tag { min-width:22px; display:inline-block; text-align:center; }
+.snippet-code { max-height:66vh; overflow:auto; min-width:0; border:1px solid var(--border); border-radius:var(--radius); }
+.snippet-code .line-number { user-select:none; }
+.research-panel textarea.research-source { font-family:var(--mono); white-space:pre-wrap; overflow-wrap:anywhere; }
+
+.wiki-heading { margin-bottom:14px; }
+@media (max-width:640px) { .wiki-tree { padding-left:7px; } }

@@ -227,6 +227,71 @@ def main():
                     isolated.close()
                     page.set_viewport_size({'width':1440,'height':900})
 
+                    # C: Wiki, Snippets, личные заметки и коллекции.
+                    page.goto(base+'/repo/nullroot/network-lab?tab=wiki')
+                    page.get_by_role('link',name='Новая страница',exact=True).click()
+                    page.locator('input[name=slug]').fill('architecture')
+                    page.locator('input[name=title]').fill('Архитектура проекта')
+                    page.locator('textarea[name=body]').fill('# Структура\n\n- Первый раздел\n- Второй раздел')
+                    page.get_by_role('button',name='Создать страницу').click()
+                    wiki_url=page.url
+                    assert page.get_by_role('heading',name='Архитектура проекта').is_visible()
+                    page.screenshot(path=str(output/'wiki-page.png'),full_page=True)
+                    page.get_by_role('link',name='Редактировать',exact=True).click()
+                    page.locator('textarea[name=body]').fill('# Структура\n\nНовая редакция')
+                    page.get_by_role('button',name='Сохранить новую ревизию').click()
+                    page.get_by_role('link',name='История',exact=True).click()
+                    page.get_by_role('link',name='Сравнить с r1').click()
+                    assert page.get_by_role('heading',name='Сравнение r1 → r2').is_visible()
+                    page.goto(wiki_url)
+                    page.locator('form:has(input[name=kind][value=wiki]) button').click()
+
+                    page.goto(base+'/research?tab=snippets')
+                    page.get_by_role('link',name='Новый фрагмент').click()
+                    page.locator('input[name=title]').fill('Личный C-фрагмент')
+                    page.locator('select[name=language]').select_option('c')
+                    page.locator('select[name=scope]').select_option('personal')
+                    page.locator('input[name=tags]').fill('C, Test')
+                    page.locator('textarea[name=code]').fill('int main(void) { return 42; }')
+                    page.get_by_role('button',name='Создать фрагмент').click()
+                    snippet_url=page.url
+                    assert page.locator('.snippet-code .line-number').count()==1
+                    page.screenshot(path=str(output/'snippet-page.png'),full_page=True)
+                    page.locator('form:has(input[name=kind][value=snippet]) button').click()
+                    assert page.get_by_text('Личный C-фрагмент',exact=True).is_visible()
+                    assert page.get_by_text('Архитектура проекта',exact=True).is_visible()
+                    page.screenshot(path=str(output/'workspace-collection.png'),full_page=True)
+
+                    page.goto(base+'/research?tab=notes')
+                    page.locator('form[action="/research/note/folder"] input[name=name]').fill('Эксперименты')
+                    page.get_by_role('button',name='Создать папку').click()
+                    page.get_by_role('link',name='Новая заметка').click()
+                    page.locator('input[name=title]').fill('Личный эксперимент')
+                    page.locator('select[name=folder_id]').select_option(label='Эксперименты')
+                    page.locator('input[name=tags]').fill('Test')
+                    page.locator('textarea[name=body]').fill('# Гипотеза\n\n- [ ] Измерить\n- [x] Сохранить результат')
+                    page.get_by_role('button',name='Сохранить заметку').click()
+                    note_url=page.url
+                    assert page.locator('.md-checklist').count()==2
+                    page.screenshot(path=str(output/'workspace-note.png'),full_page=True)
+                    isolated=browser.new_context(java_script_enabled=False)
+                    outsider=isolated.new_page()
+                    assert outsider.goto(wiki_url).status==200
+                    assert outsider.goto(snippet_url+'/revision/1/raw').status==404
+                    assert outsider.goto(note_url+'/export').status==404
+                    isolated.close()
+                    page.locator('form[action$="/archive"] input[name=confirm]').check()
+                    page.get_by_role('button',name='Архивировать заметку').click()
+                    assert page.get_by_text('Заметка в архиве.').is_visible()
+                    page.locator('form[action$="/restore"] input[name=confirm]').check()
+                    page.get_by_role('button',name='Восстановить заметку').click()
+                    page.set_viewport_size({'width':390,'height':844})
+                    for url,name in ((wiki_url,'wiki'),(snippet_url,'snippet'),(note_url,'note')):
+                        page.goto(url)
+                        assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
+                        page.screenshot(path=str(output/('workspace-'+name+'-mobile.png')),full_page=True)
+                    page.set_viewport_size({'width':1440,'height':900})
+
                     page.goto(base+'/')
                     assert page.get_by_role('heading',name='Обзор репозиториев').is_visible()
                     assert page.get_by_text('private-notes').count()==0

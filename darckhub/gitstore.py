@@ -86,6 +86,19 @@ class GitStore:
             raise GitError("Некорректный объект Git")
         return oid
 
+    def reachable_commit(self, storage_id, oid):
+        """Полный SHA и достижимость из видимых веток/тегов, не произвольный объект."""
+        if not OBJECT_ID.fullmatch(oid):
+            raise GitError("Коммит не найден")
+        folder=self.folder(storage_id)
+        if self.run(folder,'cat-file','-t',oid).strip()!=b'commit':
+            raise GitError("Коммит не найден")
+        containing=self.run(folder,'for-each-ref','--contains='+oid,'--format=%(refname)','refs/heads/','refs/tags/')
+        allowed=set(self.refs(storage_id))
+        if not any(raw.decode('utf-8','replace') in allowed for raw in containing.splitlines()):
+            raise GitError("Коммит не найден")
+        return oid
+
     def head(self, storage_id, ref="refs/heads/main"):
         return self.resolve(storage_id, ref)
 
@@ -154,12 +167,12 @@ class GitStore:
 
     def history(self, storage_id, ref="refs/heads/main"):
         oid = self.resolve(storage_id,ref)
-        output = self.run(self.folder(storage_id), "log", "-30", "-z", "--format=%h%x00%an%x00%at%x00%s", oid, '--')
+        output = self.run(self.folder(storage_id), "log", "-30", "-z", "--format=%H%x00%an%x00%at%x00%s", oid, '--')
         fields = output.decode('utf-8','replace').split('\0')
         rows = []
         for i in range(0,len(fields)-3,4):
             h, author, timestamp, subject = fields[i:i+4]
-            if re.fullmatch(r'[0-9a-f]{4,64}',h) and timestamp.isdigit() and int(timestamp)<=253402300799:
+            if OBJECT_ID.fullmatch(h) and timestamp.isdigit() and int(timestamp)<=253402300799:
                 rows.append([h,author,timestamp,subject])
         return rows
 

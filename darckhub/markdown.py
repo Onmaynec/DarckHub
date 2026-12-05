@@ -36,7 +36,7 @@ def valid_text(text):
 
 
 def safe_url(raw):
-    # Не разрешаем относительные, protocol-relative, data:, javascript:,
+    # Внешние ссылки: не разрешаем относительные, protocol-relative, data:, javascript:,
     # credentials и обходы через пробелы, управляющие символы или backslash.
     if not raw or len(raw)>1024 or any(ch.isspace() or ord(ch)<32 or ord(ch)==127 or ch in '\\<>"\'' for ch in raw):
         return False
@@ -47,6 +47,19 @@ def safe_url(raw):
                 and (parts.port is None or 1<=parts.port<=65535))
     except ValueError:
         return False
+
+
+# Только маршруты чтения, без query, fragment, percent-escape и переходов ..
+# Это ссылки пользователя, а не включение содержимого приватного объекта.
+INTERNAL = re.compile(
+    r'(?:/research/(?:work|snippet)/[0-9]{1,12}(?:/revision/[0-9]{1,12})?'
+    r'|/repo/[a-z0-9][a-z0-9_-]{2,31}/[a-z0-9][a-z0-9_.-]{0,62}'
+    r'(?:/wiki(?:/[a-z0-9][a-z0-9_-]{0,119}(?:/revision/[0-9]{1,12})?)?'
+    r'|/snapshot/(?:[0-9a-f]{40}|[0-9a-f]{64}))?)\Z')
+
+
+def internal_url(raw):
+    return bool(INTERNAL.fullmatch(raw))
 
 
 def inline(text):
@@ -63,7 +76,9 @@ def inline(text):
             out.append('<em>'+e(token[1:-1])+'</em>')
         elif m.lastgroup=='link':
             label,raw=token[1:-1].split('](',1)
-            if safe_url(raw):
+            if internal_url(raw):
+                out.append(f'<a href="{e(raw)}">{e(label)}</a>')
+            elif safe_url(raw):
                 out.append(f'<a href="{e(raw)}" rel="noreferrer noopener">{e(label)} <span class="external-mark">↗ внешняя ссылка</span></a>')
             else:
                 out.append(e(token))
@@ -146,7 +161,14 @@ def render(text):
                 match=LIST.fullmatch(lines[i])
                 if not match or bool(match.group(2))!=(tag=='ol'):
                     break
-                out.append('<li>'+inline(match.group(3))+'</li>')
+                item=match.group(3)
+                check=re.fullmatch(r'\[([ xX])\] (.*)',item) if tag=='ul' else None
+                if check:
+                    done=check.group(1).lower()=='x'
+                    state='Выполнено' if done else 'Не выполнено'
+                    out.append(f'<li class="md-checklist"><span class="tag" aria-label="{state}">{"✓" if done else "□"}</span> '+inline(check.group(2))+'</li>')
+                else:
+                    out.append('<li>'+inline(item)+'</li>')
                 i+=1
             out.append('</'+tag+'>')
         elif line.startswith('>'):

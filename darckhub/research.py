@@ -221,28 +221,6 @@ def set_bookmark(db,ctx,item,enabled):
                (user_id,item,int(time.time())))
 
 
-def personal_notes(db,ctx,query):
-    user_id=require(ctx)
-    page=page_number(value(query,'page','1'))
-    where=" WHERE n.owner_id=? AND n.archived=0"
-    params=[user_id]
-    q=value(query,'q')[:120].strip()
-    if q:
-        where+=" AND instr(dh_casefold(n.title),?)>0";params.append(q.casefold())
-    total=db.execute('SELECT count(*) FROM research_notes n'+where,params).fetchone()[0]
-    rows=db.execute('''SELECT n.id,n.title,n.updated_at,f.name folder FROM research_notes n
-        LEFT JOIN research_note_folders f ON f.id=n.folder_id AND f.owner_id=n.owner_id'''+where+
-        ' ORDER BY n.updated_at DESC,n.id DESC LIMIT ? OFFSET ?',params+[PAGE_SIZE,(page-1)*PAGE_SIZE]).fetchall()
-    return rows,total,page,q
-
-
-def note_detail(db,ctx,item):
-    user_id=uid(ctx)
-    row=db.execute('SELECT id,title,body,updated_at,archived FROM research_notes WHERE id=? AND owner_id=?',(item,user_id)).fetchone()
-    if not row: fail('Заметка не найдена','404 Not Found')
-    return row
-
-
 # Publication Engine. Все операции записи вызываются в BEGIN IMMEDIATE;
 # read routes используют единый снимок SQLite для проверки области и чтения.
 MAX_REVISIONS=100

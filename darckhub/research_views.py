@@ -10,6 +10,7 @@ TABS={
     'mine':('Мои исследования','repo'),
     'drafts':('Черновики','file'),
     'bookmarks':('Закладки','star'),
+    'snippets':('Snippets','file'),
     'notes':('Мои заметки','file'),
 }
 DESCRIPTIONS={
@@ -17,8 +18,9 @@ DESCRIPTIONS={
     'accessible':'Опубликованные материалы, доступные вам с учётом текущих прав на репозитории.',
     'mine':'Ваши опубликованные и архивированные работы. Черновики вынесены в отдельный раздел.',
     'drafts':'Ваши личные черновики. Незавершённые редакции не видны другим пользователям.',
-    'bookmarks':'Сохранённые доступные публикации. Если доступ отозван, материал исключается из списка.',
-    'notes':'Ваше личное хранилище заметок. Создание и редактирование появятся на этапе 07.',
+    'bookmarks':'Сохранённые доступные объекты. Если доступ отозван, материал исключается из списка.',
+    'snippets':'Версионируемые фрагменты исходного кода.',
+    'notes':'Ваше личное хранилище заметок.',
 }
 
 
@@ -31,7 +33,7 @@ def options(values,selected='',empty=None):
 def shell(ctx,tab,body,title=None,count=None):
     nav=''.join(f'<a class="list-link {"selected" if key==tab else ""}" href="{v.url("/research",tab=key)}"'
                 f'{" aria-current=page" if key==tab else ""}>{v.icon(icon)} {v.e(label)}</a>'
-                for key,(label,icon) in TABS.items() if ctx.user or key=='catalog')
+                for key,(label,icon) in TABS.items() if ctx.user or key in ('catalog','snippets'))
     left=v.panel('Research Hub',nav)
     if ctx.user:
         left+=v.panel('Личное пространство','<p class="muted">Черновики и личные заметки доступны только автору. Привязка к репозиторию не меняет его права.</p><a class="button primary" href="/research/new">Новый черновик</a>')
@@ -42,7 +44,7 @@ def shell(ctx,tab,body,title=None,count=None):
         right+=v.panel('Результаты','<div class="research-counter"><strong>'+str(count)+'</strong><span>В текущей выдаче</span></div><p class="muted">Счётчик учитывает фильтры и область доступа.</p>')
     cats=''.join(f'<a class="list-link" href="{v.url("/research",tab="catalog",category=key)}">{v.e(label)}</a>' for key,label in r.CATEGORIES.items())
     right+=v.panel('Категории',cats)
-    right+=v.panel('Этап разработки','<span class="tag">v0.5.0 · Research Hub</span><p class="muted">Каталог, редактор, ревизии и Markdown готовы. Далее — Wiki, Snippets и заметки.</p>')
+    right+=v.panel('Этап разработки','<span class="tag">v0.5.0 · Research Hub</span><p class="muted">Каталог, публикации, Wiki, Snippets, заметки и коллекции готовы. Далее — источники и рецензирование.</p>')
     content=f'<div class="workspace explore-grid research-grid"><aside>{left}</aside><section class="panel research-panel"><div class="eyebrow">DARCKHUB / RESEARCH WORKSPACE</div>{body}</section><aside>{right}</aside></div>'
     return v.layout(ctx,title or TABS.get(tab,('Исследования',))[0],content,'research')
 
@@ -193,7 +195,7 @@ def editor(ctx,db,row,preview_tags=None):
             f'<label>Markdown<textarea class="research-source" name="body" rows="18" maxlength="65536" spellcheck="false">\n{v.e(row["body"])}</textarea></label>')
         help_text=('<details class="markdown-help"><summary>Поддерживаемый Markdown</summary><p># Заголовки, **жирный**, *курсив*, '
             '`код`, списки, &gt; цитаты, таблицы с разделителями |, блоки из трёх обратных кавычек, '
-            'ссылки [текст](https://...). Источники можно перечислить в тексте. HTML и изображения не загружаются. '
+            'ссылки [текст](https://...). Источники можно перечислить в тексте. Внутренние ссылки на Wiki и Snippets не встраивают содержимое. HTML и изображения не загружаются. '
             'До 64 КиБ UTF-8, 4096 строк, до 4096 символов в строке.</p></details>')
         body+=f'<form class="stack research-editor" method="post" action="{path}/save">{v.csrf(ctx)}<input type="hidden" name="version" value="{row["version"]}"><input type="hidden" name="base_revision" value="{row["base_revision"] or 0}">{fields}{help_text}<div class="actions"><button type="submit" class="primary">Сохранить черновик</button><button type="submit" class="quiet" formaction="{path}/preview">Предпросмотр</button></div></form>'
     else:
@@ -248,15 +250,3 @@ def compare(ctx,db,left,right):
                 body+=f'<pre class="{cls}">{v.e(line)}</pre>'
         body+='</div>'
     return shell(ctx,'catalog',body,'Сравнение ревизий')
-
-
-def notes(ctx,db,query):
-    rows,total,page,q=r.personal_notes(db,ctx,query)
-    body=f'<h1>Мои заметки</h1><p class="muted">{v.e(DESCRIPTIONS["notes"])}</p><form class="filters" action="/research" method="get"><input type="hidden" name="tab" value="notes">{v.form_input("Поиск","q",kind="search",value=q,attrs="maxlength=120")}<button type="submit">Найти</button></form>'
-    body+=''.join(f'<article class="discussion-row"><div><h3><a href="/research/note/{row["id"]}">{v.e(row["title"])}</a></h3><p class="muted">{v.e(row["folder"] or "Без папки")} · {v.date(row["updated_at"])}</p></div></article>' for row in rows) or '<div class="empty">Личных заметок пока нет.</div>'
-    return shell(ctx,'notes',body+pagination('notes',page,total,{'q':q}),count=total)
-
-
-def note(ctx,row):
-    body=f'<a href="/research?tab=notes">← Мои заметки</a><h1>{v.e(row["title"])}</h1><p class="muted">{v.date(row["updated_at"])} · Только вам</p><pre class="research-text">{v.e(row["body"])}</pre>'
-    return shell(ctx,'notes',body,row['title'])

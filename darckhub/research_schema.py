@@ -1,12 +1,12 @@
-"""Добавочная схема Research Workspace (user_version=1)."""
-SCHEMA_VERSION = 1
+"""Добавочная схема Research Workspace (версии 1 и 2)."""
+SCHEMA_VERSION = 2
 TABLES = {
     'research_publications', 'research_revisions', 'research_drafts',
     'research_revision_tags', 'research_draft_tags', 'research_sources', 'research_git_links',
     'research_wiki_pages', 'research_wiki_revisions', 'research_snippets',
     'research_snippet_revisions', 'research_note_folders', 'research_notes',
     'research_bookmarks', 'research_comments', 'research_reviews', 'research_reports',
-    'research_moderation',
+    'research_moderation', 'research_snippet_revision_tags', 'research_note_tags',
 }
 
 # Публичная карточка читает только закреплённую ревизию, а не изменяемый черновик.
@@ -192,3 +192,30 @@ CREATE TABLE IF NOT EXISTS research_moderation (
     FOREIGN KEY(publication_id,comment_id) REFERENCES research_comments(publication_id,id)
 );
 """
+
+# Добавочная миграция после этапов A/B. SCHEMA выше не меняется.
+MIGRATION_2 = """
+ALTER TABLE research_notes ADD COLUMN version INTEGER NOT NULL DEFAULT 1 CHECK(version>0);
+CREATE TABLE research_snippet_revision_tags (
+    snippet_id INTEGER NOT NULL, revision INTEGER NOT NULL,
+    tag TEXT NOT NULL CHECK(length(tag) BETWEEN 1 AND 32),
+    PRIMARY KEY(snippet_id,revision,tag),
+    FOREIGN KEY(snippet_id,revision) REFERENCES research_snippet_revisions(snippet_id,revision) ON DELETE CASCADE
+);
+CREATE INDEX research_snippet_tags_filter ON research_snippet_revision_tags(tag,snippet_id,revision);
+CREATE TABLE research_note_tags (
+    note_id INTEGER NOT NULL REFERENCES research_notes(id) ON DELETE CASCADE,
+    tag TEXT NOT NULL CHECK(length(tag) BETWEEN 1 AND 32),
+    PRIMARY KEY(note_id,tag)
+);
+CREATE INDEX research_note_tags_filter ON research_note_tags(tag,note_id);
+CREATE TRIGGER research_wiki_revision_immutable BEFORE UPDATE ON research_wiki_revisions
+BEGIN
+    SELECT RAISE(ABORT,'wiki revision is immutable');
+END;
+CREATE TRIGGER research_snippet_revision_immutable BEFORE UPDATE ON research_snippet_revisions
+BEGIN
+    SELECT RAISE(ABORT,'snippet revision is immutable');
+END;
+"""
+TRIGGERS = {'research_revision_immutable','research_wiki_revision_immutable','research_snippet_revision_immutable'}

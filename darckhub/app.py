@@ -1,5 +1,6 @@
 """Локальное приложение WSGI. Никаких внешних сервисов и JavaScript."""
 import hmac
+import json
 import re
 import sqlite3
 import time
@@ -13,6 +14,7 @@ from . import views as v
 from . import git_http, collaboration as c, collab_views as cv
 from . import community as community, community_views as community_ui
 from . import research as research, research_views as research_ui
+from . import workspace as ws, workspace_views as workspace_ui
 from .access import role_for, can_view, can_write_ref, can_issue_token
 from .gitstore import GitStore, GitError
 from .security import (TOKEN, USERNAME, REPONAME, SESSION_SECONDS, digest, token,
@@ -250,7 +252,68 @@ class Application:
             return Response(v.new_repo(ctx,"Git не смог создать репозиторий."),"500 Internal Server Error")
         return Response.redirect(f'/repo/{ctx.user["username"]}/{name}')
 
+    def repository_workspace(self,ctx,db,method,parts,query,form):
+        db.execute('BEGIN IMMEDIATE' if method=='POST' else 'BEGIN')
+        repo=self.repo(ctx,db,parts[2],parts[3])
+        base=v.repo_url(repo)
+        feature=parts[4] if len(parts)>4 else 'wiki'
+        rest=parts[5:]
+        if feature=='snapshot':
+            if method!='GET' or len(rest)!=1:
+                raise HTTPError('404 Not Found','Снимок не найден')
+            try:
+                sha=self.git.reachable_commit(repo['storage_id'],rest[0])
+                files=self.git.files_at(repo['storage_id'],sha)
+                filename=first(query,'file') if 'file' in query else None
+                content=self.git.read_at(repo['storage_id'],filename,sha) if filename is not None else ''
+            except GitError:
+                raise HTTPError('404 Not Found','Снимок или текстовый файл не найден')
+            return workspace_ui.snapshot(ctx,repo,sha,files,filename,content)
+        if not rest and method=='GET':
+            try:
+                sha=self.git.head(repo['storage_id'])
+            except GitError:
+                sha=None
+            return workspace_ui.wiki_index(ctx,db,repo,query,sha)
+        if rest==['new']:
+            ws.repository_edit(db,ctx,repo)
+            if method=='GET':
+                return workspace_ui.wiki_editor(ctx,db,repo)
+            slug=ws.wiki_create(db,ctx,repo,form)
+            return Response.redirect(base+'/wiki/'+slug)
+        if rest:
+            slug=rest[0]
+            trailing=rest[1:]
+            path=base+'/wiki/'+slug
+            if trailing==['edit']:
+                ws.repository_edit(db,ctx,repo)
+                if method=='GET':
+                    return workspace_ui.wiki_editor(ctx,db,repo,ws.wiki_detail(db,repo,slug))
+                ws.wiki_save(db,ctx,repo,slug,form)
+                return Response.redirect(path)
+            if method=='GET':
+                if not trailing:
+                    return workspace_ui.wiki_page(ctx,db,repo,ws.wiki_detail(db,repo,slug))
+                if trailing==['history']:
+                    body=workspace_ui.revision_history(path,*ws.wiki_history(db,repo,slug))
+                    return workspace_ui.wiki_shell(ctx,db,repo,body,'История Wiki')
+                if trailing==['compare']:
+                    a=ws.wiki_detail(db,repo,slug,c.identifier(first(query,'from')))
+                    b=ws.wiki_detail(db,repo,slug,c.identifier(first(query,'to')))
+                    body=workspace_ui.revision_compare(path,a,b,'body',[('title','Название')])
+                    return workspace_ui.wiki_shell(ctx,db,repo,body,'Сравнение Wiki')
+                if len(trailing) in (2,3) and trailing[0]=='revision':
+                    row=ws.wiki_detail(db,repo,slug,c.identifier(trailing[1]))
+                    if len(trailing)==2:
+                        return workspace_ui.wiki_page(ctx,db,repo,row)
+                    if trailing[2]=='download':
+                        return self.text_download(row['body'],f'wiki-{row["id"]}-r{row["revision"]}.md')
+        raise HTTPError('404 Not Found','Страница не найдена')
+
     def repository_route(self,ctx,db,method,parts,query,form):
+        if len(parts)>=4 and ((len(parts)>4 and parts[4] in ('wiki','snapshot')) or
+                (len(parts)==4 and method=='GET' and first(query,'tab')=='wiki')):
+            return self.repository_workspace(ctx,db,method,parts,query,form)
         if len(parts) not in (4,5):
             raise HTTPError("404 Not Found","Страница не найдена")
         repo=self.repo(ctx,db,parts[2],parts[3])
@@ -365,7 +428,7 @@ class Application:
         starred=bool(ctx.user and db.execute('SELECT 1 FROM stars WHERE user_id=? AND repo_id=?',(ctx.user['id'],repo['id'])).fetchone())
         collab_html=cv.render(ctx,db,self.git,repo,role,tab,query,refs) if tab in ('issues','merge','members') else ''
         fork_parent=db.execute("SELECT r.name,u.username FROM forks f JOIN repositories r ON r.id=f.parent_repo_id JOIN users u ON u.id=r.owner_id WHERE f.repo_id=? AND r.visibility='public' AND r.hidden=0",(repo['id'],)).fetchone()
-        return v.repository(ctx,repo,files,filename,content,self.git.history(sid,ref),starred,tab,error,refs=refs,ref=ref,compare=compare,tokens=tokens,role=role,collab_html=collab_html,fork_parent=fork_parent)
+        return v.repository(ctx,repo,files,filename,content,self.git.history(sid,ref),starred,tab,error,refs=refs,ref=ref,compare=compare,tokens=tokens,role=role,collab_html=collab_html,fork_parent=fork_parent,bookmark_html=workspace_ui.bookmark_button(ctx,db,"repo",repo["id"]))
 
     def community_route(self,ctx,db,method,path,query,form):
         if path=='/community' and method=='GET':
@@ -404,6 +467,77 @@ class Application:
                 return Response.redirect(community.org_action(db,ctx,org,role,parts[4],form))
         raise HTTPError('404 Not Found','Страница не найдена')
 
+    @staticmethod
+    def text_download(body,filename,mime='text/plain; charset=utf-8'):
+        return Response(body,mime=mime,headers=(('Content-Disposition',f'attachment; filename="{filename}"'),))
+
+    def snippet_route(self,ctx,db,method,parts,query,form):
+        if parts==['','research','snippet','new']:
+            if method=='GET':
+                return workspace_ui.snippet_editor(ctx,db) if ctx.user else Response.redirect('/login')
+            item=ws.snippet_create(db,ctx,form)
+            return Response.redirect(f'/research/snippet/{item}')
+        if len(parts)<4: raise HTTPError('404 Not Found','Фрагмент не найден')
+        item=c.identifier(parts[3]);path=f'/research/snippet/{item}'
+        trailing=parts[4:]
+        if trailing==['edit']:
+            if method=='GET':
+                row=ws.snippet_detail(db,ctx,item)
+                research.require_edit(db,ctx,row)
+                return workspace_ui.snippet_editor(ctx,db,row)
+            ws.snippet_save(db,ctx,item,form)
+            return Response.redirect(path)
+        if method=='GET':
+            if not trailing:
+                return workspace_ui.snippet_page(ctx,db,ws.snippet_detail(db,ctx,item))
+            if trailing==['history']:
+                body=workspace_ui.revision_history(path,*ws.snippet_history(db,ctx,item))
+                return research_ui.shell(ctx,'snippets',body,'История фрагмента')
+            if trailing==['compare']:
+                a=ws.snippet_detail(db,ctx,item,c.identifier(first(query,'from')))
+                b=ws.snippet_detail(db,ctx,item,c.identifier(first(query,'to')))
+                tags=(ws.snippet_tags(db,item,a['revision']),ws.snippet_tags(db,item,b['revision']))
+                body=workspace_ui.revision_compare(path,a,b,'code',[('title','Название'),('description','Описание'),('language','Язык')],tags)
+                return research_ui.shell(ctx,'snippets',body,'Сравнение фрагмента')
+            if len(trailing) in (2,3) and trailing[0]=='revision':
+                revision=c.identifier(trailing[1]);row=ws.snippet_detail(db,ctx,item,revision)
+                if len(trailing)==2: return workspace_ui.snippet_page(ctx,db,row)
+                if trailing[2]=='raw': return Response(row['code'],mime='text/plain; charset=utf-8')
+                if trailing[2]=='download':
+                    return self.text_download(row['code'],f'snippet-{item}-r{revision}.txt')
+        raise HTTPError('404 Not Found','Страница не найдена')
+
+    def note_route(self,ctx,db,method,parts,form):
+        if len(parts)==4 and parts[3]=='new':
+            if method=='GET':
+                return workspace_ui.note_editor(ctx,db) if ctx.user else Response.redirect('/login')
+            item=ws.note_create(db,ctx,form)
+            return Response.redirect(f'/research/note/{item}')
+        if len(parts)==4 and parts[3]=='folder' and method=='POST':
+            ws.folder_create(db,ctx,form)
+            return Response.redirect('/research?tab=notes')
+        if len(parts)<4: raise HTTPError('404 Not Found','Заметка не найдена')
+        item=c.identifier(parts[3]);path=f'/research/note/{item}'
+        trailing=parts[4:]
+        row=ws.note_detail(db,ctx,item)
+        if trailing==['edit']:
+            if method=='GET':
+                if row['archived']: raise HTTPError('409 Conflict','Сначала восстановите заметку из архива')
+                return workspace_ui.note_editor(ctx,db,row)
+            ws.note_save(db,ctx,item,form)
+            return Response.redirect(path)
+        if method=='POST' and trailing in (['archive'],['restore']):
+            ws.note_archive(db,ctx,item,form,1 if trailing==['archive'] else 0)
+            return Response.redirect(path)
+        if method=='GET':
+            if not trailing: return workspace_ui.note_page(ctx,db,row)
+            if trailing==['download']: return self.text_download(row['body'],f'note-{item}.md')
+            if trailing==['export']:
+                payload={key:row[key] for key in ('id','title','folder','body','archived','version','created_at','updated_at')}
+                payload['tags']=ws.note_tags(db,item)
+                return self.text_download(json.dumps(payload,ensure_ascii=False,indent=2),f'note-{item}.json','application/json; charset=utf-8')
+        raise HTTPError('404 Not Found','Страница не найдена')
+
     def research_route(self,ctx,db,method,path,query,form):
         # Проверки ACL, CAS и чтение/изменения образуют целостный снимок.
         db.execute('BEGIN IMMEDIATE' if method=='POST' else 'BEGIN')
@@ -411,10 +545,14 @@ class Application:
             tab=first(query,'tab','catalog')
             if tab not in research_ui.TABS:
                 raise HTTPError('404 Not Found','Раздел не найден')
-            if tab!='catalog' and not ctx.user:
+            if tab not in ('catalog','snippets') and not ctx.user:
                 return Response.redirect('/login')
             if tab=='notes':
-                return research_ui.notes(ctx,db,query)
+                return workspace_ui.personal_notes(ctx,db,query)
+            if tab=='snippets':
+                return workspace_ui.snippet_listing(ctx,db,query)
+            if tab=='bookmarks':
+                return workspace_ui.collection(ctx,db,query)
             return research_ui.library(ctx,db,tab,query)
         if path=='/research/new':
             if method=='GET':
@@ -424,9 +562,16 @@ class Application:
             return Response.redirect(f'/research/draft/{item}')
         if path=='/research/bookmark' and method=='POST':
             item=c.identifier(first(form,'item'))
-            research.set_bookmark(db,ctx,item,first(form,'enabled'))
+            ws.set_bookmark(db,ctx,'publication',item,first(form,'enabled'))
+            return Response.redirect('/research?tab=bookmarks')
+        if path=='/research/collection' and method=='POST':
+            ws.set_bookmark(db,ctx,first(form,'kind'),c.identifier(first(form,'item')),first(form,'enabled'))
             return Response.redirect('/research?tab=bookmarks')
         parts=path.split('/')
+        if len(parts)>=3 and parts[2]=='snippet':
+            return self.snippet_route(ctx,db,method,parts,query,form)
+        if len(parts)>=3 and parts[2]=='note':
+            return self.note_route(ctx,db,method,parts,form)
         if len(parts)>=5 and parts[2] in ('work','draft'):
             item=c.identifier(parts[3])
             action=parts[4]
@@ -467,8 +612,6 @@ class Application:
                 return research_ui.detail(ctx,db,research.published_detail(db,ctx,item))
             if parts[2]=='draft':
                 return research_ui.detail(ctx,db,research.draft_detail(db,ctx,item),draft=True)
-            if parts[2]=='note':
-                return research_ui.note(ctx,research.note_detail(db,ctx,item))
         raise HTTPError('404 Not Found','Страница не найдена')
 
     def route(self,ctx,db,method,path,query,form):

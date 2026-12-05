@@ -154,7 +154,7 @@ def git_secret(ctx, repo, secret):
     return layout(ctx,'Токен Git',f'<div class="auth-wrap wide"><section class="panel auth"><div class="eyebrow">DARCKHUB / GIT ACCESS</div><h1>Токен создан</h1><div class="alert warning">Сохраните его сейчас. Этот токен не показывается повторно. Используйте его вместо пароля Git, не добавляйте в URL или файлы проекта.</div><pre class="recovery-code">{e(secret)}</pre><a class="button primary" href="{url(path,tab="access")}">К Git-доступу</a></section></div>','repos')
 
 
-def repository(ctx, repo, files, filename, content, history, starred=False, tab="code", error="", *, refs, ref, compare=None, tokens=(), role=None, collab_html="", fork_parent=None):
+def repository(ctx, repo, files, filename, content, history, starred=False, tab="code", error="", *, refs, ref, compare=None, tokens=(), role=None, collab_html="", fork_parent=None, bookmark_html=""):
     path = repo_url(repo)
     owner = role=='owner'
     writable = can_write_ref(role,ref) and ref.startswith('refs/heads/')
@@ -173,7 +173,7 @@ def repository(ctx, repo, files, filename, content, history, starred=False, tab=
     if tab in ("issues","merge","members"):
         body=f'<div class="git-section">{collab_html}</div>'
     elif tab == 'commits':
-        body = '<h2>История коммитов</h2>'+"".join(f'<div class="commit-row"><code>{e(h[0])}</code><span>{e(h[3])}</span><span class="muted">{e(h[1])} · {date(h[2])}</span></div>' for h in history)
+        body = '<h2>История коммитов</h2>'+"".join(f'<div class="commit-row"><a href="{path}/snapshot/{e(h[0])}"><code>{e(h[0][:12])}</code></a><span>{e(h[3])}</span><span class="muted">{e(h[1])} · {date(h[2])}</span></div>' for h in history)
     elif tab=='refs':
         items=''.join(f'<div class="ref-row"><a href="{url(path,ref=r)}">{icon("branch")} {e(ref_label(r))}</a>{"<span class=tag>default</span>" if r=="refs/heads/main" else ""}</div>' for r in refs)
         create=f'<form class="stack git-form" method="post" action="{path}/ref">{csrf(ctx)}<label>Тип<select name="kind"><option value="branch">Ветка</option>{"<option value=tag>Тег</option>" if owner else ""}</select></label>{form_input("Имя", "name", attrs="required maxlength=120")}<label>Источник<select name="source">{ref_options(refs,ref)}</select></label><button type="submit" class="primary">Создать</button></form>' if role in ('owner','contributor') else ''
@@ -198,14 +198,16 @@ def repository(ctx, repo, files, filename, content, history, starred=False, tab=
         edit = f'<a class="button quiet" href="{url(path+"/edit",file=filename,ref=ref)}">Редактировать</a>' if writable and filename and not error else ''
         body = f'<div class="filebar"><span>{icon("file")} {e(filename or "Файл")}</span>{edit}</div>{error_box(error)}<div class="code-view" tabindex="0" aria-label="Содержимое файла">{code_rows or "<p class=muted>Файл пуст.</p>"}</div>'
     right = panel("О репозитории", f'<p>{e(repo["description"] or "Без описания")}</p><span class="tag">{e(repo["language"])}</span><div class="info-list"><span>{icon("user")} <a href="/u/{e(repo["username"])}">{e(repo["username"])}</a></span><span>{icon("clock")} {date(repo["updated_at"])}</span><span>{icon("file")} {len(files)} файлов</span><span>{icon("branch")} {sum(r.startswith("refs/heads/") for r in refs)} веток · {sum(r.startswith("refs/tags/") for r in refs)} тегов</span></div>')
+    if bookmark_html:
+        right += panel('Коллекция',bookmark_html)
     if fork_parent:
         right += panel("Источник форка",f'<a href="{repo_url(fork_parent)}">{e(fork_parent["username"])}/{e(fork_parent["name"])}</a>')
     if ctx.user and repo['visibility']=='public' and not repo['hidden']:
         right += panel("Форк",f'<form class="stack" method="post" action="{path}/fork">{csrf(ctx)}{form_input("Имя форка","name",value=repo["name"],attrs="required maxlength=64")}<button type="submit">{icon("branch")} Создать форк</button></form>')
-    right += panel("Активность", "".join(f'<div class="activity"><code>{e(h[0])}</code><span>{e(h[3])}</span><small>{date(h[2])}</small></div>' for h in history[:4]))
+    right += panel("Активность", "".join(f'<div class="activity"><a href="{path}/snapshot/{e(h[0])}"><code>{e(h[0][:12])}</code></a><span>{e(h[3])}</span><small>{date(h[2])}</small></div>' for h in history[:4]))
     if ctx.user and repo['visibility']=='public' and not owner:
         right += panel("Обратная связь", f'<form class="stack" method="post" action="{path}/report">{csrf(ctx)}<label>Причина жалобы<textarea name="reason" required maxlength="500" rows="3"></textarea></label><button type="submit">Сообщить о проблеме</button></form>')
-    tabs=''.join(f'<a class="{"selected" if tab==key else ""}" href="{url(path,tab=key,ref=ref)}">{e(label)}</a>' for key,label in [('code','Код'),('commits','Коммиты'),('refs','Ветки и теги'),('compare','Сравнение'),('issues','Issues'),('merge','Merge Requests'),('members','Участники'),('access','Git-доступ')])
+    tabs=''.join(f'<a class="{"selected" if tab==key else ""}" href="{url(path,tab=key,ref=ref)}">{e(label)}</a>' for key,label in [('code','Код'),('commits','Коммиты'),('refs','Ветки и теги'),('compare','Сравнение'),('wiki','Wiki'),('issues','Issues'),('merge','Merge Requests'),('members','Участники'),('access','Git-доступ')])
     header = f'<section class="repo-heading"><div class="heading-row"><div><div class="eyebrow">DARCKHUB / REPOSITORY</div><h1>{icon("branch")} <a class="muted" href="/u/{e(repo["username"])}">{e(repo["username"])}</a> / {e(repo["name"])} <span class="tag">{visibility}</span></h1><p class="muted">{e(repo["description"])}</p>{"<span class=warning-text>Скрыт из общего каталога</span>" if repo["hidden"] else ""}</div><div class="actions">{actions}</div></div><nav class="repo-tabs">{tabs}</nav></section>'
     return layout(ctx, repo['name'], header+f'<div class="workspace repo-grid"><aside>{left}</aside><section class="panel code-panel">{body}</section><aside>{right}</aside></div>', 'repos')
 

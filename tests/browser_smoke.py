@@ -463,6 +463,43 @@ def main():
                     assert '/login' in guest.url
                     guest.goto(base+'/')
                     assert guest.locator('.topic-chip').count()==0
+                    # v0.8.0: личный черновик релиза и JSON только для владельца.
+                    page.set_viewport_size({'width':1440,'height':900})
+                    dev_project='/repo/nullroot/build-tools'
+                    dev_path=dev_project+'/developer'
+                    dev_api='/api/v1/project/nullroot/build-tools'
+                    page.goto(base+dev_project)
+                    page.get_by_role('link',name='Подготовка релиза').click()
+                    assert page.get_by_role('heading',name='Подготовка релиза').is_visible()
+                    assert page.get_by_text('Нет черновика',exact=True).is_visible()
+                    page.locator('input[name=label]').fill('v1.0.0')
+                    page.locator('textarea[name=notes]').fill('Проверить руководство пользователя.')
+                    page.locator('input[name=check_review]').check()
+                    page.locator('input[name=check_docs]').check()
+                    page.get_by_role('button',name='Сохранить черновик').click()
+                    assert page.get_by_role('status').get_by_text('Черновик сохранён.').is_visible()
+                    assert page.get_by_text('2/4',exact=True).is_visible()
+                    page.screenshot(path=str(output/'developer-draft.png'),full_page=True)
+                    data=page.goto(base+dev_api).json()
+                    assert data['checklist']['completed']==2
+                    assert data['documents']['readme']
+                    assert 'notes' not in data['draft']
+                    assert guest.goto(base+dev_api).status==401
+                    page.goto(base+dev_project+'/edit')
+                    page.locator('input[name=file]').fill('CHANGELOG.md')
+                    page.locator('textarea[name=content]').fill('# Изменения\n- Уточнена документация.')
+                    page.locator('input[name=message]').fill('Обновить документацию')
+                    page.get_by_role('button',name='Сохранить коммит').click()
+                    page.goto(base+dev_path)
+                    assert page.get_by_text('Ветка main изменилась.',exact=True).is_visible()
+                    page.screenshot(path=str(output/'developer-stale.png'),full_page=True)
+                    page.get_by_role('button',name='Обновить ревизию и сбросить отметки').click()
+                    assert page.get_by_text('0/4',exact=True).is_visible()
+                    assert page.locator('input[name=check_review]').is_checked() is False
+                    assert page.locator('textarea[name=notes]').input_value()=='Проверить руководство пользователя.'
+                    page.set_viewport_size({'width':390,'height':844})
+                    assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
+                    page.screenshot(path=str(output/'developer-mobile.png'),full_page=True)
                     browser.close()
             finally:
                 server.shutdown();worker.join(timeout=5)

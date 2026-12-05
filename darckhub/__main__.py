@@ -1,5 +1,6 @@
 """Локальный запуск и управление администратором."""
 import argparse
+import json
 import os
 import shutil
 from pathlib import Path
@@ -23,9 +24,16 @@ def main():
     sub=parser.add_subparsers(dest='command',required=True)
     serve=sub.add_parser('serve',help='Запустить локальный сервер')
     serve.add_argument('--port',type=int,default=8766)
+    doctor=sub.add_parser('doctor',help='Проверить структуру локального хранилища без изменений')
+    doctor.add_argument('--json',action='store_true',help='Вывести JSON-отчёт')
     admin=sub.add_parser('set-admin',help='Назначить или снять администратора')
     admin.add_argument('username');admin.add_argument('--revoke',action='store_true')
     args=parser.parse_args()
+    if args.command=='doctor':
+        from .doctor import diagnose,render
+        report=diagnose(args.data)
+        print(json.dumps(report,ensure_ascii=False,indent=2) if args.json else render(report))
+        raise SystemExit(0 if report['ok'] else 1)
     if args.command=='set-admin':
         store=Storage(args.data)
         with store.connect() as db:

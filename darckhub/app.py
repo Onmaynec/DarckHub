@@ -19,6 +19,7 @@ from . import research_extras as rx, research_feedback as feedback, research_ext
 from . import research_search_views as search_ui
 from . import account_security as sec, account_views as security_ui
 from . import discovery, discovery_views as discovery_ui
+from . import developer, developer_views as developer_ui
 from .access import role_for, can_view, can_write_ref, can_issue_token
 from .gitstore import GitStore, GitError
 from .security import (TOKEN, USERNAME, REPONAME, SESSION_SECONDS, digest, token,
@@ -112,16 +113,22 @@ class Application:
 
     def __call__(self, env, start_response):
         ctx = Context()
+        path = env.get("PATH_INFO", "/")
+        api = path.startswith("/api/") or path=="/api"
         try:
             if not HOST.fullmatch(env.get("HTTP_HOST", "")):
                 raise HTTPError("400 Bad Request", "Разрешён только локальный адрес")
             method = env.get("REQUEST_METHOD", "GET")
-            if method not in ('GET','POST'):
+            if method not in ('GET','POST') and not api:
                 raise HTTPError("405 Method Not Allowed", "Метод не поддерживается")
-            path = env.get("PATH_INFO", "/")
             if len(path) > 1024 or len(env.get('QUERY_STRING','')) > 4096:
                 raise HTTPError("414 URI Too Long", "Слишком длинный адрес")
-            if path.startswith('/git/'):
+            if api:
+                with self.storage.connect() as db:
+                    db.execute('BEGIN')
+                    ctx=self.session_context(env,db)
+                    response=self.developer_api(ctx,db,method,path,env.get('QUERY_STRING',''))
+            elif path.startswith('/git/'):
                 with self.storage.connect() as db:
                     response = git_http.handle(self.git,db,env,path)
             elif method == 'GET' and path in ('/static/logo.webp','/static/style.css','/static/favicon.svg'):
@@ -144,9 +151,9 @@ class Application:
                         raise HTTPError("403 Forbidden", "Сессия формы устарела. Откройте страницу заново.")
                     response = self.route(ctx, db, method, path, query, form)
         except (HTTPError, c.CollaborationError) as exc:
-            response = Response(v.information(ctx, exc.status.split(' ',1)[0], f'<p>{v.e(getattr(exc,"message",str(exc)))}</p><a href="/">Вернуться на главную</a>'), exc.status)
+            response = self.json_response({"error":exc.status.split(" ",1)[0]},exc.status) if api else Response(v.information(ctx, exc.status.split(' ',1)[0], f'<p>{v.e(getattr(exc,"message",str(exc)))}</p><a href="/">Вернуться на главную</a>'), exc.status)
         except (GitError, sqlite3.Error, OSError):
-            response = Response(v.information(ctx,"Ошибка", "<p>Операция не выполнена. Проверьте доступность локального хранилища и Git.</p>"), "500 Internal Server Error")
+            response = self.json_response({"error":"500"},"500 Internal Server Error") if api else Response(v.information(ctx,"Ошибка", "<p>Операция не выполнена. Проверьте доступность локального хранилища и Git.</p>"), "500 Internal Server Error")
         if isinstance(response, str):
             response = Response(response)
         body = response.body.encode('utf-8') if isinstance(response.body,str) else response.body
@@ -320,6 +327,45 @@ class Application:
                         return self.text_download(row['body'],f'wiki-{row["id"]}-r{row["revision"]}.md')
         raise HTTPError('404 Not Found','Страница не найдена')
 
+    @staticmethod
+    def json_response(payload,status="200 OK",headers=()):
+        return Response(json.dumps(payload,ensure_ascii=False,separators=(',',':')),status,headers,"application/json; charset=utf-8")
+
+    def developer_api(self,ctx,db,method,path,query_string):
+        if method!='GET':
+            return self.json_response({'error':'405'},'405 Method Not Allowed',(('Allow','GET'),))
+        if not ctx.user:
+            return self.json_response({'error':'401'},'401 Unauthorized')
+        parts=path.split('/')
+        if len(parts)!=6 or parts[1:4]!=['api','v1','project']:
+            return self.json_response({'error':'404'},'404 Not Found')
+        if query_string:
+            return self.json_response({'error':'400'},'400 Bad Request')
+        repo=db.execute(REPO_SELECT+' WHERE u.username=? AND r.name=?',(parts[4],parts[5])).fetchone()
+        if not developer.permitted(repo,ctx.user['id']):
+            return self.json_response({'error':'404'},'404 Not Found')
+        current=developer.inspect(self.git,repo)
+        return self.json_response(developer.manifest(repo,developer.draft_for(db,repo['id']),current))
+
+    def developer_route(self,ctx,db,method,parts,query,form):
+        if not ctx.user:
+            return Response.redirect('/login')
+        db.execute('BEGIN IMMEDIATE' if method=='POST' else 'BEGIN')
+        repo=self.repo(ctx,db,parts[2],parts[3])
+        if not developer.permitted(repo,ctx.user['id']):
+            raise HTTPError('404 Not Found','Репозиторий не найден')
+        current=developer.inspect(self.git,repo)
+        draft=developer.draft_for(db,repo['id'])
+        if method=='GET':
+            return developer_ui.page(ctx,repo,draft,current,saved=first(query,'saved')=='1')
+        if not consume_attempt(db,'developer:'+str(ctx.user['id']),60,600):
+            return Response(developer_ui.page(ctx,repo,draft,current,error='Повторите позже.'),'429 Too Many Requests')
+        try:
+            developer.save(db,repo,draft,current,form)
+        except developer.PlanError as exc:
+            return Response(developer_ui.page(ctx,repo,draft,current,error=exc.message),exc.status)
+        return Response.redirect(v.repo_url(repo)+'/developer?saved=1')
+
     def personal_topics(self,ctx,db,method,parts,query,form):
         if not ctx.user:
             return Response.redirect('/login')
@@ -342,6 +388,8 @@ class Application:
         return Response.redirect(v.repo_url(repo)+'/labels?'+urlencode({'ui':ui,'saved':'1'}))
 
     def repository_route(self,ctx,db,method,parts,query,form):
+        if len(parts)==5 and parts[4]=='developer':
+            return self.developer_route(ctx,db,method,parts,query,form)
         if len(parts)==5 and parts[4]=='labels':
             return self.personal_topics(ctx,db,method,parts,query,form)
         if len(parts)>=4 and ((len(parts)>4 and parts[4] in ('wiki','snapshot')) or
@@ -848,10 +896,10 @@ class Application:
                 return Response.redirect('/admin')
         if method=='GET':
             pages={
-                '/docs':('Документация','<h2>Начало работы</h2><ol><li>Создайте аккаунт и сохраните резервный код.</li><li>Создайте публичный либо приватный репозиторий.</li><li>Через редактор добавляйте текстовые файлы и коммиты.</li></ol><h2>Community v0.4.0</h2><p>Ветки, теги и сравнение доступны в репозитории. Clone, push и pull выполняются через локальный Smart HTTP; приватное чтение и запись требуют токен с нужными правами. Владелец может предоставить роль читателя или участника; слияние в основную ветку выполняет владелец. Issues, Merge Requests и публичные форки доступны в локальной версии.</p><h2>Сообщество</h2><p>Открывайте общие обсуждения, подписывайтесь на разработчиков и создавайте организации с командами. Приглашения подтверждает получатель. Членство в организации не даёт прав Git; приватные проекты не попадают в ленту.</p><h2>Research Workspace</h2><p>В <a href="/research">каталоге исследований</a> доступны черновики, публикации, ревизии и обсуждения. Wiki находится в репозиториях, Snippets и заметки — в Research Workspace. <a href="/research?tab=search">Общий поиск</a> учитывает текущие права; личные материалы включаются только в доступной области. Паспорт эксперимента, источники и Git-артефакты входят в опубликованную ревизию. Экспорт и история не обходят права доступа.</p><h2>Privacy &amp; Security</h2><p>В <a href="/settings/security">центре безопасности</a> доступны 2FA, резервные коды, смена пароля, отзыв сессий и Git-токенов. При включённой 2FA восстановление пароля также требует одноразовый либо резервный код 2FA.</p><h2>Discovery</h2><p>В разделе <a href="/mine">Мои репозитории</a> доступны личные темы, Unicode-поиск, фильтры по роли и видимости и RU/EN для новых экранов. Темы видны только вашему аккаунту.</p>',''),
+                '/docs':('Документация','<h2>Начало работы</h2><ol><li>Создайте аккаунт и сохраните резервный код.</li><li>Создайте публичный либо приватный репозиторий.</li><li>Через редактор добавляйте текстовые файлы и коммиты.</li></ol><h2>Community v0.4.0</h2><p>Ветки, теги и сравнение доступны в репозитории. Clone, push и pull выполняются через локальный Smart HTTP; приватное чтение и запись требуют токен с нужными правами. Владелец может предоставить роль читателя или участника; слияние в основную ветку выполняет владелец. Issues, Merge Requests и публичные форки доступны в локальной версии.</p><h2>Сообщество</h2><p>Открывайте общие обсуждения, подписывайтесь на разработчиков и создавайте организации с командами. Приглашения подтверждает получатель. Членство в организации не даёт прав Git; приватные проекты не попадают в ленту.</p><h2>Research Workspace</h2><p>В <a href="/research">каталоге исследований</a> доступны черновики, публикации, ревизии и обсуждения. Wiki находится в репозиториях, Snippets и заметки — в Research Workspace. <a href="/research?tab=search">Общий поиск</a> учитывает текущие права; личные материалы включаются только в доступной области. Паспорт эксперимента, источники и Git-артефакты входят в опубликованную ревизию. Экспорт и история не обходят права доступа.</p><h2>Privacy &amp; Security</h2><p>В <a href="/settings/security">центре безопасности</a> доступны 2FA, резервные коды, смена пароля, отзыв сессий и Git-токенов. При включённой 2FA восстановление пароля также требует одноразовый либо резервный код 2FA.</p><h2>Discovery</h2><p>В разделе <a href="/mine">Мои репозитории</a> доступны личные темы, Unicode-поиск, фильтры по роли и видимости и RU/EN для новых экранов. Темы видны только вашему аккаунту.</p><h2>Developer Ecosystem</h2><p>На странице собственного видимого репозитория откройте «Подготовка релиза». Черновик привязывается к коммиту main; проверка документации и личные отметки не публикуют релиз. JSON проекта доступен только владельцу в текущей веб-сессии.</p>',''),
                 '/privacy':('Приватность','<p>Сервис не требует email или телефон, не использует внешние шрифты или аналитику. Пароли хешируются scrypt; сессии и резервные коды хранятся в виде хешей. Секрет TOTP хранится в локальной базе и требует защиты резервной копии. Центр безопасности показывает ваши активные сессии, токены и последние действия защиты.</p><p>Приватное хранилище контролируется владельцем сервера; это не сквозное шифрование. Псевдоним не гарантирует анонимность. Git-коммиты содержат имя автора и время.</p><p>Списки подписок доступны только владельцам; состав организаций доступен их участникам. Приватные организации не отображаются в публичном каталоге. Личные темы проектов доступны только аккаунту, создавшему их, пока у него есть доступ. Этот релиз предназначен только для локальных испытаний.</p>',''),
                 '/guidelines':('Правила площадки','<p>DarckHub поддерживает техническое творчество и добросовестные исследования. Тематика проекта сама по себе не является причиной ограничения доступа.</p><p>Запрещены атаки на пользователей, публикация украденных личных данных, эксплуатация людей и заведомо незаконная деятельность. Жалобы рассматриваются индивидуально, решения фиксируются с причиной.</p>',''),
-                '/status':('Статус',f'<p><i class="status-dot"></i>Локальный процесс работает.</p><p>Версия: v{__version__} Discovery. Локальная версия; без публичного развёртывания. Здесь нет внешнего мониторинга.</p>','')}
+                '/status':('Статус',f'<p><i class="status-dot"></i>Локальный процесс работает.</p><p>Версия: v{__version__} Developer Ecosystem. Локальная версия; без публичного развёртывания. Здесь нет внешнего мониторинга.</p>','')}
             if path in pages:
                 return v.information(ctx,*pages[path])
         raise HTTPError('404 Not Found','Страница не найдена')

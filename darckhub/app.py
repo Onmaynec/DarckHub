@@ -99,7 +99,7 @@ class Application(AccountRoutes, RepositoryRoutes, CommunityRoutes, ResearchRout
         body = response.body.encode('utf-8') if isinstance(response.body,str) else response.body
         headers = [("Content-Type",response.mime),("Content-Length",str(len(body))),
                    ("Cache-Control","no-store"),("X-Content-Type-Options","nosniff"),
-                   ("Referrer-Policy","no-referrer"),("X-Frame-Options","DENY"),
+                   ("Referrer-Policy","same-origin"),("X-Frame-Options","DENY"),
                    ("Content-Security-Policy","default-src 'none'; style-src 'self'; img-src 'self'; script-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"),
                    ("Permissions-Policy","camera=(), microphone=(), geolocation=()")]
         if ctx.new_cookie:

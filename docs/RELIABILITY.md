@@ -66,7 +66,8 @@ HTTP остаётся только на loopback. Для доверенного 
 python -m darckhub serve --tls-cert /path/to/cert.pem --tls-key /path/to/key.pem
 ```
 
-TLS 1.2+, `Secure` cookie; нет доверия к X-Forwarded-Proto. Не отключайте
+TLS 1.2+, `Secure` cookie; нет доверия к X-Forwarded-Proto.
+Referrer-Policy same-origin сохраняет Origin для локальных форм и не передаёт Referer внешним адресам. Не отключайте
 проверку сертификата Git/браузера. Обычный HTTP локальной разработки не
 использует Secure. Сессии: 12 часов, до 20 на аккаунт, анонимные — 15 минут.
 События защиты содержат только тип и время. Изоляция Git-процессов,

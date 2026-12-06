@@ -269,11 +269,13 @@ class SecurityHardeningTests(unittest.TestCase):
             self.assertEqual(plain.request('/login')['status'],403)
             def https(env,start):
                 env['wsgi.url_scheme']='https'
+                if env['REQUEST_METHOD']=='POST': env['HTTP_ORIGIN']='https://'+env['HTTP_HOST']
                 return app(env,start)
             user=Client(https)
             res=user.register('alice')
             self.assertEqual(res['status'],200)
             self.assertIn('; Secure',res['headers']['Set-Cookie'])
+            self.assertEqual(res['headers']['Referrer-Policy'],'same-origin')
             setup=user.request('/settings/security/setup','POST',{'password':PASSWORD})
             self.assertEqual(setup['status'],200)
             with app.storage.connect() as db:

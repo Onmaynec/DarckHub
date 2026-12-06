@@ -158,7 +158,7 @@ class AppTests(unittest.TestCase):
         response=self.guest.request('/')
         self.assertIn("script-src 'none'",response['headers']['Content-Security-Policy'])
         self.assertEqual(response['headers']['Cache-Control'],'no-store')
-        self.assertEqual(response['headers']['Referrer-Policy'],'no-referrer')
+        self.assertEqual(response['headers']['Referrer-Policy'],'same-origin')
         self.assertNotIn('Set-Cookie',response['headers'])
         self.assertEqual(self.guest.request('/static/style.css')['status'],200)
         self.assertEqual(self.guest.request('/static/../app.py')['status'],404)

@@ -1,5 +1,6 @@
 """Локальная диагностика хранилища. SQLite открывается в режиме read-only."""
 import re
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -8,17 +9,53 @@ from pathlib import Path
 
 from . import __version__, research_schema, account_security, discovery, developer
 from .gitstore import git_env
-from .storage import SCHEMA
+from .storage import SCHEMA, schema_errors
 
 REQUIRED = set(re.findall(r'CREATE TABLE IF NOT EXISTS (\w+)', SCHEMA)) | research_schema.TABLES | account_security.TABLES | discovery.TABLES | developer.TABLES
 
 
-def diagnose(data_dir):
+def valid_git(folder, deep=False):
+    if (folder.is_symlink() or not folder.is_dir() or
+            not (folder/'HEAD').is_file() or not (folder/'objects').is_dir()):
+        return False
+    def run(*args, output=True, data=None):
+        return subprocess.run(['git',f'--git-dir={folder}','-c','core.hooksPath='+os.devnull,*args],
+                              input=data,stdout=subprocess.PIPE if output else subprocess.DEVNULL,
+                              stderr=subprocess.PIPE if output else subprocess.DEVNULL,timeout=30 if deep else 5,env=git_env())
+    try:
+        bare=run('rev-parse','--is-bare-repository')
+        head=run('symbolic-ref','HEAD')
+        branch=run('rev-parse','--verify','refs/heads/main^{commit}')
+        refs=run('for-each-ref','--format=%(objectname) %(refname)')
+        if (bare.returncode or bare.stdout.strip()!=b'true' or head.returncode or
+                head.stdout.strip()!=b'refs/heads/main' or branch.returncode or
+                refs.returncode or refs.stderr or not all(re.fullmatch(rb'[0-9a-f]{40} refs/(?:heads|tags)/.+',r)
+                                          for r in refs.stdout.splitlines())):
+            return False
+        rows=[ref.split(b' ',1) for ref in refs.stdout.splitlines()]
+        objects=run('cat-file','--batch-check=%(objectname) %(objecttype)',
+                    data=b''.join(oid+b'\n' for oid, _ in rows))
+        resolved=objects.stdout.splitlines()
+        if objects.returncode or objects.stderr or len(resolved)!=len(rows):
+            return False
+        for (oid,ref), obj in zip(rows,resolved):
+            parts=obj.split()
+            if len(parts)!=2 or parts[0]!=oid or parts[1] not in (b'commit',b'tree',b'blob',b'tag'):
+                return False
+            if ref.startswith(b'refs/heads/') and parts[1]!=b'commit':
+                return False
+        return not deep or run('fsck','--full','--no-reflogs',output=False).returncode==0
+    except (OSError,subprocess.TimeoutExpired):
+        return False
+
+
+def diagnose(data_dir, deep=False):
     root=Path(data_dir).resolve()
     report={'version':__version__,'expected_schema':research_schema.SCHEMA_VERSION,'schema':None,
             'git_available':False,'database_readable':False,'quick_check':False,
             'foreign_keys_ok':False,'required_tables_ok':False,'repository_root_exists':(root/'repositories').is_dir(),
-            'repositories':None,'missing_or_invalid_repositories':None}
+            'repositories':None,'missing_or_invalid_repositories':None,
+            'required_schema_ok':False,'schema_errors':[], 'orphan_repositories':None,'deep':deep}
     if shutil.which('git'):
         try:
             proc=subprocess.run(['git','--version'],capture_output=True,timeout=5,env=git_env())
@@ -35,8 +72,11 @@ def diagnose(data_dir):
             report['foreign_keys_ok']=db.execute('PRAGMA foreign_key_check').fetchone() is None
             tables={row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             report['required_tables_ok']=REQUIRED.issubset(tables)
+            report['schema_errors']=schema_errors(db)
+            report['required_schema_ok']=not report['schema_errors']
             if 'repositories' in tables:
                 count=missing=0
+                known=set()
                 repo_root=root/'repositories'
                 for sid, in db.execute('SELECT storage_id FROM repositories'):
                     count+=1
@@ -44,15 +84,19 @@ def diagnose(data_dir):
                         missing+=1
                         continue
                     folder=repo_root/(sid+'.git')
-                    if not folder.is_dir() or not (folder/'HEAD').is_file() or not (folder/'objects').is_dir():
+                    known.add(folder.name)
+                    if not valid_git(folder,deep):
                         missing+=1
                 report['repositories'],report['missing_or_invalid_repositories']=count,missing
+                if repo_root.is_dir():
+                    report['orphan_repositories']=sum(1 for child in repo_root.iterdir()
+                        if child.name.endswith('.git') and child.name not in known)
     except (sqlite3.Error,OSError):
         # Do not expose paths, raw DB errors or user data.
         report['database_readable']=False
     report['ok']=bool(report['git_available'] and report['database_readable'] and report['quick_check'] and
-                      report['foreign_keys_ok'] and report['required_tables_ok'] and report['repository_root_exists'] and
-                      report['schema']==report['expected_schema'] and report['missing_or_invalid_repositories']==0)
+                      report['foreign_keys_ok'] and report['required_tables_ok'] and report['required_schema_ok'] and report['repository_root_exists'] and
+                      report['schema']==report['expected_schema'] and report['missing_or_invalid_repositories']==0 and report['orphan_repositories']==0)
     return report
 
 
@@ -66,9 +110,12 @@ def render(report):
         f"Проверка структуры SQLite: {fmt(report['quick_check'])}",
         f"Внешние ключи: {fmt(report['foreign_keys_ok'])}",
         f"Обязательные таблицы: {fmt(report['required_tables_ok'])}",
+        f"Обязательная схема: {fmt(report['required_schema_ok'])}",
         f"Каталог Git: {fmt(report['repository_root_exists'])}",
         f"Репозитории: {report['repositories'] if report['repositories'] is not None else 'недоступно'}",
         f"Отсутствующие или некорректные каталоги: {report['missing_or_invalid_repositories'] if report['missing_or_invalid_repositories'] is not None else 'недоступно'}",
+        f"Неучтённые Git-каталоги: {report['orphan_repositories'] if report['orphan_repositories'] is not None else 'недоступно'}",
         f"Итог: {fmt(report['ok'])}",
-        "Только диагностика структуры; не проверяет все Git-объекты и не заменяет резервное копирование.",
+        "Глубокая проверка git fsck." if report['deep'] else "Быстрая проверка Git; используйте --deep для git fsck.",
+        "Диагностика не заменяет резервное копирование.",
     ])

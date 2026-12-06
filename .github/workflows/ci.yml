@@ -23,6 +23,7 @@ jobs:
       - run: git --version
       - run: python -m compileall -q darckhub
       - run: python -m unittest discover -s tests -v
+      - run: python -c "from pathlib import Path; import darckhub; assert Path('VERSION').read_text().strip() == darckhub.__version__"
       - run: python -m darckhub --version
   browser:
     runs-on: ubuntu-latest
@@ -40,3 +41,35 @@ jobs:
           name: browser-preview
           path: browser-artifacts/
           if-no-files-found: ignore
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [tests, browser]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Публикация проверенного предварительного релиза
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(cat VERSION)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag="v$version"
+          notes="docs/releases/$tag.md"
+          if [[ ! -f "$notes" ]]; then
+            echo "Нет явно подготовленного описания релиза."
+            exit 0
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Релиз уже опубликован."
+            exit 0
+          fi
+          if git ls-remote --exit-code origin "refs/tags/$tag" >/dev/null; then
+            git fetch --no-tags origin "refs/tags/$tag"
+            [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" == "$GITHUB_SHA" ]]
+          fi
+          title="$(head -n 1 "$notes" | sed 's/^# //')"
+          gh release create "$tag" --target "$GITHUB_SHA" --prerelease --title "$title" --notes-file "$notes"

@@ -29,14 +29,16 @@ def render(ctx,db,git,repo,role,tab,query,refs):
     if tab=='members':
         return members(ctx,db,repo,role,path)
     raw=c.value(query,'item')
+    ref=c.value(query,'ref','refs/heads/main')
     if raw:
-        return detail(ctx,db,git,repo,role,tab,path,c.lookup(db,repo['id'],tab,c.identifier(raw)))
-    items,state=c.list_items(db,repo['id'],tab,c.value(query,'state','open'))
+        return detail(ctx,db,git,repo,role,tab,path,c.lookup(db,repo['id'],tab,c.identifier(raw)),query)
+    items,state,total,page=c.list_items(db,repo['id'],tab,c.value(query,'state','open'),v.page_number(c.value(query,'page','1')))
     title='Issues · Задачи' if tab=='issues' else 'Merge Requests'
     statuses=['open','closed']+(['merged'] if tab=='merge' else [])+['all']
-    filters=''.join(f'<a class="button {"primary" if state==s else "quiet"}" href="{v.url(path,tab=tab,state=s)}">{STATES.get(s,"Все")}</a>' for s in statuses)
-    rows=''.join(f'<article class="discussion-row"><div><a href="{v.url(path,tab=tab,item=r["id"])}"><strong>{v.e(r["title"])}</strong></a><p class="muted">#{r["id"]} · {v.e(r["author"])} · {v.date(r["updated_at"])}</p></div>{badge(r["state"])}</article>' for r in items)
+    filters=''.join(f'<a class="button {"primary" if state==s else "quiet"}" href="{v.url(path,tab=tab,state=s,ref=ref)}">{STATES.get(s,"Все")}</a>' for s in statuses)
+    rows=''.join(f'<article class="discussion-row"><div><a href="{v.url(path,tab=tab,item=r["id"],state=state,page=page,ref=ref)}"><strong>{v.e(r["title"])}</strong></a><p class="muted">#{r["id"]} · {v.e(r["author"])} · {v.date(r["updated_at"])}</p></div>{badge(r["state"])}</article>' for r in items)
     body=f'<h2>{title}</h2><nav class="actions collab-filters">{filters}</nav>{rows or "<p class=empty>Пока нет записей.</p>"}'
+    body+=v.pagination(path,page,total,c.PAGE_SIZE,tab=tab,state=state,ref=ref)
     if not ctx.user:
         return body+'<p><a href="/login">Войдите</a>, чтобы участвовать в обсуждении.</p>'
     fields=v.form_input('Заголовок','title',attrs='required maxlength=120')+textarea()
@@ -51,11 +53,12 @@ def render(ctx,db,git,repo,role,tab,query,refs):
     return body+'<div class="collab-form"><h2>Новый Merge Request</h2>'+form(ctx,path,'mr-create',fields,'Открыть MR',primary=True)+'</div>'
 
 
-def detail(ctx,db,git,repo,role,tab,path,row):
+def detail(ctx,db,git,repo,role,tab,path,row,query):
     item=row['id']; state=row['state']; owner=role=='owner'
     author=bool(ctx.user and ctx.user['id']==row['author_id'])
     prefix='issue' if tab=='issues' else 'mr'
-    body=f'<a href="{v.url(path,tab=tab)}">← К списку</a><div class="heading-row discussion-heading"><h2>#{item} · {v.e(row["title"])}</h2>{badge(state)}</div><p class="muted">{v.e(row["author"])} · {v.date(row["created_at"])}</p><p class="discussion-text">{v.e(row["body"])}</p>'
+    list_state=c.value(query,'state','open'); list_page=v.page_number(c.value(query,'page','1')); ref=c.value(query,'ref','refs/heads/main')
+    body=f'<a href="{v.url(path,tab=tab,state=list_state,page=list_page,ref=ref)}">← К списку</a><div class="heading-row discussion-heading"><h2>#{item} · {v.e(row["title"])}</h2>{badge(state)}</div><p class="muted">{v.e(row["author"])} · {v.date(row["created_at"])}</p><p class="discussion-text">{v.e(row["body"])}</p>'
     if tab=='merge':
         source=c.source_for(db,repo,row['source_repo_id'])
         if source:
@@ -81,8 +84,10 @@ def detail(ctx,db,git,repo,role,tab,path,row):
     if state!='merged' and (owner or author):
         body+=form(ctx,path,prefix+'-state','','Закрыть' if state=='open' else 'Открыть снова',{'item':item,'state':'closed' if state=='open' else 'open'})
     body+='<div class="collab-form"><h2>Обсуждение</h2>'
-    for comment in c.comments(db,tab,item):
+    comments,total,page=c.comments(db,tab,item,v.page_number(c.value(query,"comments_page","1")))
+    for comment in comments:
         body+=f'<article class="discussion-comment"><p class="muted">{v.e(comment["author"])} · {v.date(comment["created_at"])}</p><p class="discussion-text">{v.e(comment["body"])}</p></article>'
+    body+=v.pagination(path,page,total,c.PAGE_SIZE,'comments_page',tab=tab,item=item,state=list_state,ref=ref,**{'page':list_page})
     if ctx.user and state=='open':
         body+=form(ctx,path,prefix+'-comment',textarea('Комментарий',True),'Добавить комментарий',{'item':item},True)
     return body+'</div>'

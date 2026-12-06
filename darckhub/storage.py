@@ -5,6 +5,7 @@ import time
 from pathlib import Path
 
 from . import research_schema, account_security, discovery, developer
+from .security import consume_attempt
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -174,6 +175,50 @@ def execute_schema(db, script):
         raise sqlite3.DatabaseError('Незавершённая команда миграции')
 
 
+def migrations():
+    return {1: research_schema.SCHEMA, 2: research_schema.MIGRATION_2,
+            3: research_schema.MIGRATION_3, 4: account_security.MIGRATION_4,
+            5: discovery.MIGRATION_5, 6: developer.MIGRATION_6}
+
+
+def schema_objects(db):
+    # SQLite stores DDL for explicit objects, including constraints and trigger bodies.
+    return {(kind, name): ' '.join(sql.split()) for kind, name, sql in db.execute(
+        "SELECT type,name,sql FROM sqlite_master WHERE sql IS NOT NULL AND "
+        "type IN ('table','index','trigger') AND name NOT LIKE 'sqlite_%'")}
+
+
+def schema_errors(db, version=research_schema.SCHEMA_VERSION):
+    """Compare with the schema produced by the official migration chain, in memory."""
+    with contextlib.closing(sqlite3.connect(':memory:')) as expected:
+        execute_schema(expected, SCHEMA)
+        chain = migrations()
+        for target in range(1, version + 1):
+            execute_schema(expected, chain[target])
+        required = schema_objects(expected)
+    actual = schema_objects(db)
+    return [f'{kind}:{name}' for (kind, name), ddl in sorted(required.items())
+            if actual.get((kind, name)) != ddl]
+
+
+class Connection(sqlite3.Connection):
+    """Track rate-budget mutations so a failed business transaction cannot undo them."""
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.attempts_to_preserve = []
+
+    def remember_attempt(self, subject, limit, window):
+        self.attempts_to_preserve.append((subject, limit, window))
+
+    def preserve_attempts(self):
+        pending, self.attempts_to_preserve = self.attempts_to_preserve, []
+        if pending:
+            with self:
+                self.execute('BEGIN IMMEDIATE')
+                for subject, limit, window in pending:
+                    consume_attempt(self, subject, limit, window, remember=False)
+
+
 class Storage:
     def __init__(self, path):
         self.path = Path(path).resolve()
@@ -186,33 +231,34 @@ class Storage:
             version = db.execute('PRAGMA user_version').fetchone()[0]
             if version > research_schema.SCHEMA_VERSION or version < 0:
                 raise sqlite3.DatabaseError('Версия схемы не поддерживается; не изменяйте базу')
-            execute_schema(db, SCHEMA)  # прежние добавочные таблицы v0.1–v0.4
-            migrations = {1: research_schema.SCHEMA, 2: research_schema.MIGRATION_2, 3: research_schema.MIGRATION_3, 4: account_security.MIGRATION_4, 5: discovery.MIGRATION_5, 6: developer.MIGRATION_6}
-            for target in range(version+1,research_schema.SCHEMA_VERSION+1):
-                if target not in migrations:
+            # v0.1–0.4 used user_version=0. Only those databases (or new ones)
+            # may receive missing baseline tables. A versioned schema must be intact.
+            if version == 0:
+                execute_schema(db, SCHEMA)
+            elif schema_errors(db, version):
+                raise sqlite3.DatabaseError('Повреждена обязательная схема; восстановите резервную копию')
+            chain = migrations()
+            for target in range(version+1, research_schema.SCHEMA_VERSION+1):
+                if target not in chain:
                     raise sqlite3.DatabaseError('Отсутствует обязательная миграция')
-                execute_schema(db,migrations[target])
+                execute_schema(db, chain[target])
                 db.execute(f'PRAGMA user_version={target}')
-            # При повторном запуске не пересоздаём отсутствующие таблицы Research:
-            # повреждённое хранилище должно восстанавливаться из резервной копии.
-            tables={row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            triggers={row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
-            note_columns={row['name'] for row in db.execute("PRAGMA table_info(research_notes)")}
-            links_columns={row['name'] for row in db.execute("PRAGMA table_info(research_git_links)")}
-            report_columns={row['name'] for row in db.execute("PRAGMA table_info(research_reports)")}
-            if (not developer.TABLES.issubset(tables) or not discovery.TABLES.issubset(tables) or not account_security.TABLES.issubset(tables) or not research_schema.TABLES.issubset(tables) or not research_schema.TRIGGERS.issubset(triggers)
-                    or 'version' not in note_columns or 'sha256' not in links_columns or 'reported_revision' not in report_columns):
+            if schema_errors(db):
                 raise sqlite3.DatabaseError('Не найдена обязательная схема; восстановите резервную копию')
 
     @contextlib.contextmanager
     def connect(self):
-        db = sqlite3.connect(self.path / "darckhub.sqlite3", timeout=10)
+        db = sqlite3.connect(self.path / "darckhub.sqlite3", timeout=10, factory=Connection)
         db.row_factory = sqlite3.Row
         db.create_function("dh_casefold",1,lambda text: text.casefold() if text else "",deterministic=True)
         db.execute("PRAGMA foreign_keys=ON")
         try:
-            with db:
-                yield db
+            try:
+                with db:
+                    yield db
+            except Exception:
+                db.preserve_attempts()
+                raise
         finally:
             db.close()
 

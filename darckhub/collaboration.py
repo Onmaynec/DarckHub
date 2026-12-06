@@ -198,15 +198,27 @@ def operate(db,git,repo,user,role,action,form):
     return {'tab':'merge','item':item}
 
 
-def list_items(db,repo_id,kind,state):
+PAGE_SIZE = 100
+
+
+def list_items(db,repo_id,kind,state,page=1):
     table={'issues':'issues','merge':'merge_requests'}[kind]
     if state not in ('open','closed','merged','all'): state='open'
     if kind=='issues' and state=='merged': state='open'
     clause='' if state=='all' else ' AND t.state=?'
     params=(repo_id,) if state=='all' else (repo_id,state)
-    return db.execute(f'SELECT t.*,u.username author FROM {table} t JOIN users u ON u.id=t.author_id WHERE t.repo_id=?'+clause+' ORDER BY t.updated_at DESC,t.id DESC LIMIT 100',params).fetchall(),state
+    where=' WHERE t.repo_id=?'+clause
+    total=db.execute(f'SELECT count(*) FROM {table} t'+where,params).fetchone()[0]
+    page=max(1,min(page,(total+PAGE_SIZE-1)//PAGE_SIZE))
+    rows=db.execute(f'SELECT t.*,u.username author FROM {table} t JOIN users u ON u.id=t.author_id'+where+
+                    ' ORDER BY t.updated_at DESC,t.id DESC LIMIT ? OFFSET ?',(*params,PAGE_SIZE,(page-1)*PAGE_SIZE)).fetchall()
+    return rows,state,total,page
 
 
-def comments(db,kind,item):
+def comments(db,kind,item,page=1):
     table,parent=('issue_comments','issue_id') if kind=='issues' else ('merge_comments','request_id')
-    return db.execute(f'SELECT c.*,u.username author FROM {table} c JOIN users u ON u.id=c.author_id WHERE c.{parent}=? ORDER BY c.id DESC LIMIT 100',(item,)).fetchall()[::-1]
+    total=db.execute(f'SELECT count(*) FROM {table} WHERE {parent}=?',(item,)).fetchone()[0]
+    page=max(1,min(page,(total+PAGE_SIZE-1)//PAGE_SIZE))
+    rows=db.execute(f'SELECT c.*,u.username author FROM {table} c JOIN users u ON u.id=c.author_id WHERE c.{parent}=? ORDER BY c.id DESC LIMIT ? OFFSET ?',
+                    (item,PAGE_SIZE,(page-1)*PAGE_SIZE)).fetchall()[::-1]
+    return rows,total,page

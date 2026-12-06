@@ -138,10 +138,12 @@ def revision_compare(path,left,right,content_key,fields,tags=None):
     return body+'</div>'
 
 
-def snapshot(ctx,repo,sha,files,filename,content):
+def snapshot(ctx,repo,sha,files,filename,content,total,page):
     path=v.repo_url(repo);base=path+'/snapshot/'+sha
     body=f'<div class="panel research-panel"><a href="{path}?tab=wiki">← Wiki</a><h1>Снимок Git</h1><p><a href="{path}">{v.e(repo["username"])}/{v.e(repo["name"])}</a></p><pre class="research-text">{v.e(sha)}</pre><p class="muted">Закреплённая ревизия, только чтение.</p>'
-    body+=''.join(f'<a class="file-link" href="{v.url(base,file=name)}">{v.icon("file")} {v.e(name)}</a>' for name,_ in files)
+    body+=''.join(f'<a class="file-link" href="{v.url(base,file=name,files_page=page)}">{v.icon("file")} {v.e(name)}</a>' for name,_ in files)
+    from .gitstore import MAX_FILES
+    body+=v.pagination(base,page,total,MAX_FILES,'files_page')
     if filename is not None:
         body+=f'<h2>{v.e(filename)}</h2><pre class="research-text">{v.e(content)}</pre>'
     return v.layout(ctx,'Снимок Git',body+'</div>','repos')

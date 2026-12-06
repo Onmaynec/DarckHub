@@ -186,11 +186,15 @@ class Application:
         if not USERNAME.fullmatch(name) or not valid_password(password):
             return Response(v.auth(ctx,mode,"Проверьте псевдоним (3–32 символа) и пароль (12–128 символов)."), "400 Bad Request")
         db.execute("BEGIN IMMEDIATE")
-        if not consume_attempt(db,"global-auth",80,600) or not consume_attempt(db,mode+":"+name):
+        row = db.execute("SELECT * FROM users WHERE username=?",(name,)).fetchone()
+        # Unknown accounts and registrations share bounded, separate budgets.
+        # They must not lock valid logins for other accounts.
+        subject = mode+":"+name if row and mode != 'register' else 'auth-unregistered:'+mode
+        limit = 8 if row and mode != 'register' else 80
+        if not consume_attempt(db,subject,limit,600):
             return Response(v.auth(ctx,mode,"Слишком много попыток. Повторите позже."), "429 Too Many Requests")
         if mode != 'login' and password != first(form,'confirm'):
             return Response(v.auth(ctx,mode,"Пароли не совпадают."), "400 Bad Request")
-        row = db.execute("SELECT * FROM users WHERE username=?",(name,)).fetchone()
         if mode == 'login':
             verified = verify_password(password,row['password_hash'] if row else self.dummy_hash)
             if not row or not verified:
@@ -199,7 +203,7 @@ class Application:
                 return Response(v.auth(ctx,mode,"Неверный или уже использованный код 2FA."), "401 Unauthorized")
             self.rotate(ctx,db,row['id'])
             sec.event(db,row['id'],'login')
-            db.execute("DELETE FROM attempts WHERE subject=?", (mode+":"+name,))
+            db.execute("DELETE FROM attempts WHERE subject=?", (subject,))
             return Response.redirect('/')
         recovery = token()
         if mode == 'register':
@@ -235,8 +239,8 @@ class Application:
             page=1
         scope = '(r.owner_id=? OR (r.hidden=0 AND EXISTS (SELECT 1 FROM repo_members m WHERE m.repo_id=r.id AND m.user_id=?)))' if mine else "r.visibility='public' AND r.hidden=0"
         scope_params = [ctx.user['id']]*2 if mine else []
-        where=scope+" AND (instr(lower(r.name),lower(?))>0 OR instr(lower(u.username),lower(?))>0 OR instr(lower(r.description),lower(?))>0)"
-        params=scope_params+[q,q,q]
+        where=scope+" AND (instr(dh_casefold(r.name),?)>0 OR instr(dh_casefold(u.username),?)>0 OR instr(dh_casefold(r.description),?)>0)"
+        params=scope_params+[q.casefold()]*3
         if language:
             where+=' AND r.language=?'
             params.append(language)
@@ -280,12 +284,12 @@ class Application:
                 raise HTTPError('404 Not Found','Снимок не найден')
             try:
                 sha=self.git.reachable_commit(repo['storage_id'],rest[0])
-                files=self.git.files_at(repo['storage_id'],sha)
+                files,total,page=self.git.file_page(repo['storage_id'],sha,v.page_number(first(query,'files_page','1')))
                 filename=first(query,'file') if 'file' in query else None
                 content=self.git.read_at(repo['storage_id'],filename,sha) if filename is not None else ''
             except GitError:
                 raise HTTPError('404 Not Found','Снимок или текстовый файл не найден')
-            return workspace_ui.snapshot(ctx,repo,sha,files,filename,content)
+            return workspace_ui.snapshot(ctx,repo,sha,files,filename,content,total,page)
         if not rest and method=='GET':
             try:
                 sha=self.git.head(repo['storage_id'])
@@ -451,8 +455,9 @@ class Application:
             filename=first(form,'file')
             content=first(form,'content')
             try:
-                files=self.git.files(sid,ref)
-                if len(files)>=200 and filename not in {f for f,_ in files}:
+                head=self.git.head(sid,ref)
+                _,total,_=self.git.file_page(sid,head)
+                if total>=200 and not self.git.file_entry(sid,head,filename):
                     raise GitError("Достигнут лимит веб-редактора: 200 файлов")
                 if not consume_attempt(db,"commit:"+str(ctx.user['id']),60,600):
                     raise GitError("Слишком много коммитов. Повторите позже.")
@@ -484,7 +489,7 @@ class Application:
             head=self.git.resolve(sid,ref)
         except GitError:
             raise HTTPError('400 Bad Request','Выбранный тег не указывает на коммит')
-        files=self.git.files_at(sid,head)
+        files,total_files,files_page=self.git.file_page(sid,head,v.page_number(first(query,"files_page","1")))
         filename=first(query,'file','README.md' if any(f=='README.md' for f,_ in files) else (files[0][0] if files else ''))
         tab=first(query,'tab','code')
         if tab not in ('code','commits','refs','compare','access','issues','merge','members'):
@@ -509,7 +514,7 @@ class Application:
         starred=bool(ctx.user and db.execute('SELECT 1 FROM stars WHERE user_id=? AND repo_id=?',(ctx.user['id'],repo['id'])).fetchone())
         collab_html=cv.render(ctx,db,self.git,repo,role,tab,query,refs) if tab in ('issues','merge','members') else ''
         fork_parent=db.execute("SELECT r.name,u.username FROM forks f JOIN repositories r ON r.id=f.parent_repo_id JOIN users u ON u.id=r.owner_id WHERE f.repo_id=? AND r.visibility='public' AND r.hidden=0",(repo['id'],)).fetchone()
-        return v.repository(ctx,repo,files,filename,content,self.git.history(sid,ref),starred,tab,error,refs=refs,ref=ref,compare=compare,tokens=tokens,role=role,collab_html=collab_html,fork_parent=fork_parent,bookmark_html=workspace_ui.bookmark_button(ctx,db,"repo",repo["id"]))
+        return v.repository(ctx,repo,files,filename,content,self.git.history(sid,ref),starred,tab,error,refs=refs,ref=ref,compare=compare,tokens=tokens,role=role,collab_html=collab_html,fork_parent=fork_parent,bookmark_html=workspace_ui.bookmark_button(ctx,db,"repo",repo["id"]),file_count=total_files,files_page=files_page,file_page_params={**{k:first(query,k) for k in ("item","state","page","comments_page","base","target","file") if k in query},"ref":ref,"tab":tab})
 
     def community_route(self,ctx,db,method,path,query,form):
         if path=='/community' and method=='GET':
@@ -899,7 +904,7 @@ class Application:
                 '/docs':('Документация','<h2>Начало работы</h2><ol><li>Создайте аккаунт и сохраните резервный код.</li><li>Создайте публичный либо приватный репозиторий.</li><li>Через редактор добавляйте текстовые файлы и коммиты.</li></ol><h2>Community v0.4.0</h2><p>Ветки, теги и сравнение доступны в репозитории. Clone, push и pull выполняются через локальный Smart HTTP; приватное чтение и запись требуют токен с нужными правами. Владелец может предоставить роль читателя или участника; слияние в основную ветку выполняет владелец. Issues, Merge Requests и публичные форки доступны в локальной версии.</p><h2>Сообщество</h2><p>Открывайте общие обсуждения, подписывайтесь на разработчиков и создавайте организации с командами. Приглашения подтверждает получатель. Членство в организации не даёт прав Git; приватные проекты не попадают в ленту.</p><h2>Research Workspace</h2><p>В <a href="/research">каталоге исследований</a> доступны черновики, публикации, ревизии и обсуждения. Wiki находится в репозиториях, Snippets и заметки — в Research Workspace. <a href="/research?tab=search">Общий поиск</a> учитывает текущие права; личные материалы включаются только в доступной области. Паспорт эксперимента, источники и Git-артефакты входят в опубликованную ревизию. Экспорт и история не обходят права доступа.</p><h2>Privacy &amp; Security</h2><p>В <a href="/settings/security">центре безопасности</a> доступны 2FA, резервные коды, смена пароля, отзыв сессий и Git-токенов. При включённой 2FA восстановление пароля также требует одноразовый либо резервный код 2FA.</p><h2>Discovery</h2><p>В разделе <a href="/mine">Мои репозитории</a> доступны личные темы, Unicode-поиск, фильтры по роли и видимости и RU/EN для новых экранов. Темы видны только вашему аккаунту.</p><h2>Developer Ecosystem</h2><p>На странице собственного видимого репозитория откройте «Подготовка релиза». Черновик привязывается к коммиту main; проверка документации и личные отметки не публикуют релиз. JSON проекта доступен только владельцу в текущей веб-сессии.</p>',''),
                 '/privacy':('Приватность','<p>Сервис не требует email или телефон, не использует внешние шрифты или аналитику. Пароли хешируются scrypt; сессии и резервные коды хранятся в виде хешей. Секрет TOTP хранится в локальной базе и требует защиты резервной копии. Центр безопасности показывает ваши активные сессии, токены и последние действия защиты.</p><p>Приватное хранилище контролируется владельцем сервера; это не сквозное шифрование. Псевдоним не гарантирует анонимность. Git-коммиты содержат имя автора и время.</p><p>Списки подписок доступны только владельцам; состав организаций доступен их участникам. Приватные организации не отображаются в публичном каталоге. Личные темы проектов доступны только аккаунту, создавшему их, пока у него есть доступ. Этот релиз предназначен только для локальных испытаний.</p>',''),
                 '/guidelines':('Правила площадки','<p>DarckHub поддерживает техническое творчество и добросовестные исследования. Тематика проекта сама по себе не является причиной ограничения доступа.</p><p>Запрещены атаки на пользователей, публикация украденных личных данных, эксплуатация людей и заведомо незаконная деятельность. Жалобы рассматриваются индивидуально, решения фиксируются с причиной.</p>',''),
-                '/status':('Статус',f'<p><i class="status-dot"></i>Локальный процесс работает.</p><p>Версия: v{__version__} Developer Ecosystem. Локальная версия; без публичного развёртывания. Здесь нет внешнего мониторинга.</p>','')}
+                '/status':('Статус',f'<p><i class="status-dot"></i>Локальный процесс работает.</p><p>Версия: v{__version__} Reliability &amp; Bugfix. Локальная версия; без публичного развёртывания. Здесь нет внешнего мониторинга.</p>','')}
             if path in pages:
                 return v.information(ctx,*pages[path])
         raise HTTPError('404 Not Found','Страница не найдена')

@@ -3,6 +3,8 @@ from . import views as v
 from .security import digest, SESSION_SECONDS
 
 EVENTS = {
+    'login-failed':'Неудачная попытка входа', 'factor-failed':'Неудачная проверка 2FA',
+    'logout':'Выход', 'token-issued':'Git-токен создан',
     'login':'Вход', 'recovery':'Восстановление пароля', 'password':'Смена пароля',
     'totp-enabled':'Двухфакторная защита включена', 'totp-disabled':'Двухфакторная защита отключена',
     'backup-renewed':'Резервные коды 2FA обновлены', 'recovery-renewed':'Код восстановления обновлён',

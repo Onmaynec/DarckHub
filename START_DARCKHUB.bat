@@ -15,8 +15,20 @@ if errorlevel 1 (
     pause
     exit /b 1
   )
+  python -c "import cryptography.fernet" >nul 2>nul
+  if errorlevel 1 (
+    echo Install dependencies: python -m pip install -r requirements.txt
+    pause
+    exit /b 1
+  )
   python -m darckhub serve
 ) else (
+  py -3 -c "import cryptography.fernet" >nul 2>nul
+  if errorlevel 1 (
+    echo Install dependencies: py -3 -m pip install -r requirements.txt
+    pause
+    exit /b 1
+  )
   py -3 -m darckhub serve
 )
 if errorlevel 1 pause

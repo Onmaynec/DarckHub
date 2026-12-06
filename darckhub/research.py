@@ -6,7 +6,7 @@ import re
 import time
 from datetime import date, datetime, timedelta, timezone
 
-from .access import repository_read_sql, role_for
+from .access import repository_read_sql, role_for, can_contribute
 from .collaboration import CollaborationError, fail, field, identifier, value
 from .security import consume_attempt
 
@@ -195,7 +195,7 @@ def create_draft(db,ctx,form):
     if scope=='repository':
         repo_id=identifier(raw_repo)
         repo=db.execute('SELECT * FROM repositories WHERE id=?',(repo_id,)).fetchone()
-        if not repo or role_for(db,repo,user_id) not in ('owner','contributor'):
+        if not repo or not can_contribute(role_for(db,repo,user_id)):
             fail('Репозиторий не найден или недоступен для записи','404 Not Found')
     elif raw_repo:
         fail('Для личной или публичной работы не выбирайте репозиторий')
@@ -244,7 +244,7 @@ def may_edit(db,ctx,row):
     if row['scope']!='repository':
         return True
     repo=db.execute('SELECT * FROM repositories WHERE id=?',(row['repo_id'],)).fetchone()
-    return bool(repo and role_for(db,repo,uid(ctx)) in ('owner','contributor'))
+    return bool(repo and can_contribute(role_for(db,repo,uid(ctx))))
 
 
 def require_edit(db,ctx,row):

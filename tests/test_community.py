@@ -207,7 +207,7 @@ class CommunityTests(unittest.TestCase):
             db.execute('PRAGMA foreign_keys=OFF')
             for (table,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall():
                 if (table.startswith(('research_','account_','community_','org_')) or
-                    table in ('organizations','follows','personal_repo_topics','developer_release_drafts')):
+                    table in ('organizations','follows','personal_repo_topics','developer_release_drafts','secret_config','git_operations_applied')):
                     db.execute(f'DROP TABLE "{table}"')
             db.execute('DROP INDEX account_sessions_user')
             db.execute('PRAGMA user_version=0')

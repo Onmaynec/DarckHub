@@ -3,7 +3,7 @@ import re
 import time
 
 from . import markdown, research as r
-from .access import can_view, repository_read_sql, role_for
+from .access import can_view, repository_read_sql, role_for, can_contribute
 from .collaboration import fail, identifier, value
 from .security import consume_attempt
 
@@ -61,7 +61,7 @@ def repository(db,ctx,item):
 
 
 def repository_edit(db,ctx,repo):
-    if role_for(db,repo,r.uid(ctx)) not in ('owner','contributor'):
+    if not can_contribute(role_for(db,repo,r.uid(ctx))):
         fail('Недостаточно прав для записи','403 Forbidden')
 
 

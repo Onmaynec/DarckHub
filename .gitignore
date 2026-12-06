@@ -5,3 +5,6 @@ data/
 *.sqlite3*
 .coverage
 browser-artifacts/
+coverage.xml
+secrets.key
+release/

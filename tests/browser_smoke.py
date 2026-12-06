@@ -30,7 +30,7 @@ def main():
                     page.locator('input[name=password]').fill('Local-preview-password123')
                     page.locator('input[name=confirm]').fill('Local-preview-password123')
                     page.locator('form[action="/register"] button').click()
-                    assert page.get_by_role('heading',name='Аккаунт создан').is_visible()
+                    assert page.get_by_role('heading',name='Аккаунт создан').is_visible(), page.locator('h1').inner_text()
                     for name,description,language,visibility in [
                         ('network-lab','Инструментарий для локального анализа сетевых протоколов.','Rust','public'),
                         ('local-vault','Локальное хранилище конфигураций с контролем доступа.','Python','public'),

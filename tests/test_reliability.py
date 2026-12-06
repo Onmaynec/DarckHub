@@ -108,7 +108,10 @@ class ReliabilityTests(unittest.TestCase):
         self.assertEqual(diagnose(self.root)['orphan_repositories'],1)
         orphan.rmdir()
         blob=self.git.file_entry(self.sid,self.git.head(self.sid),'README.md')[2]
-        (self.folder/'objects'/blob[:2]/blob[2:]).unlink()
+        object_file=self.folder/'objects'/blob[:2]/blob[2:]
+        # Git for Windows marks loose objects read-only. Only the disposable fixture is changed.
+        object_file.chmod(0o600)
+        object_file.unlink()
         self.assertFalse(diagnose(self.root,deep=True)['ok'])
 
     def test_failed_actions_preserve_budget_and_commit_only_success(self):

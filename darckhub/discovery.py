@@ -3,6 +3,7 @@ import re
 import unicodedata
 
 from .access import can_personalize
+from . import search_index
 
 MIGRATION_5 = """
 CREATE TABLE personal_repo_topics (
@@ -99,12 +100,11 @@ def listing(db, uid, query, languages, repo_select):
     params = scope_params.copy()
     # Literal case-insensitive substring matching; no LIKE wildcards, SQL or FTS syntax.
     for term in q.split():
-        where.append("""(instr(dh_casefold(r.name),?)>0 OR instr(dh_casefold(u.username),?)>0
-            OR instr(dh_casefold(r.description),?)>0 OR EXISTS (
-                SELECT 1 FROM personal_repo_topics t WHERE t.user_id=? AND t.repo_id=r.id
-                AND instr(t.topic,?)>0))""")
-        term = term.casefold()
-        params.extend([term, term, term, uid, term])
+        predicate,args=search_index.any_fields(db,term,(('repositories','r','name'),('users','u','username'),
+                                                         ('repositories','r','description')))
+        topic_filter,topic_args=search_index.field(db,term,'personal_repo_topics','t','topic')
+        where.append('('+predicate+' OR EXISTS (SELECT 1 FROM personal_repo_topics t WHERE t.user_id=? AND t.repo_id=r.id AND '+topic_filter+'))')
+        params.extend([*args,uid,*topic_args])
     if lang:
         where.append('r.language=?')
         params.append(lang)

@@ -5,27 +5,31 @@ import time
 import tempfile
 import threading
 from pathlib import Path
-from wsgiref.simple_server import make_server
+from contextlib import closing
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from darckhub.app import Application
 from darckhub.account_security import totp
-from darckhub.__main__ import QuietHandler
+from darckhub.operations import production_server
 from playwright.sync_api import sync_playwright
 
 
 def main():
     output=Path('browser-artifacts');output.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory() as data:
-        with make_server('127.0.0.1',0,Application(data),handler_class=QuietHandler) as server:
-            worker=threading.Thread(target=server.serve_forever,daemon=True);worker.start()
-            base=f'http://127.0.0.1:{server.server_port}'
+        with closing(production_server(Application(data),0)) as server:
+            worker=threading.Thread(target=server.run,daemon=True);worker.start()
+            base=f'http://127.0.0.1:{server.effective_port}'
             try:
                 with sync_playwright() as p:
                     browser=p.chromium.launch(executable_path=os.environ.get("DARCKHUB_CHROMIUM_EXECUTABLE") or None)
                     ctx=browser.new_context(viewport={'width':1440,'height':900},java_script_enabled=False)
                     page=ctx.new_page()
                     page.goto(base+'/register')
+                    page.keyboard.press('Tab')
+                    assert page.locator('.skip').evaluate('(el) => document.activeElement === el')
+                    page.keyboard.press('Enter')
+                    assert page.locator('main').evaluate('(el) => document.activeElement === el')
                     page.locator('input[name=username]').fill('nullroot')
                     page.locator('input[name=password]').fill('Local-preview-password123')
                     page.locator('input[name=confirm]').fill('Local-preview-password123')
@@ -502,7 +506,7 @@ def main():
                     page.screenshot(path=str(output/'developer-mobile.png'),full_page=True)
                     browser.close()
             finally:
-                server.shutdown();worker.join(timeout=5)
+                server.task_dispatcher.shutdown();server.close();worker.join(timeout=5)
 
 
 if __name__=='__main__': main()

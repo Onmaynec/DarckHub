@@ -1,6 +1,7 @@
 """Локальный поиск по текущим снимкам. ACL каждого типа — до выдачи и подсчёта."""
 from . import research as r, workspace as w
 from .access import repository_read_sql
+from . import search_index
 from .collaboration import fail, identifier, value
 
 KINDS={'publication':'Публикации','wiki':'Wiki','snippet':'Snippets','note':'Заметки'}
@@ -52,11 +53,24 @@ def listing(db,ctx,query):
         expr={**fields,'kind':"'"+kind+"'"}
         where=[acl];p=list(params)
         if opts['q']:
-            tests=[f'instr(dh_casefold({field}),?)>0' for field in search_fields]
-            p.extend([opts['q'].casefold()]*len(tests))
+            aliases={'u':'users','ru':'users','r':'repositories','n':'research_notes',
+                     'p':'research_wiki_pages','f':'research_note_folders',
+                     'v':{'publication':'research_revisions','snippet':'research_snippet_revisions','wiki':'research_wiki_revisions'}.get(kind)}
+            tests=[]
+            for field in search_fields:
+                if field=="COALESCE(f.name,'')":
+                    alias,column='f','name'
+                else:
+                    alias,column=field.split('.')
+                condition,values=search_index.field(db,opts['q'],aliases[alias],alias,column)
+                tests.append(condition)
+                p.extend(values)
             if tag_query:
-                tests.append('EXISTS('+tag_query+' AND instr(t.tag,?)>0)')
-                p.append(opts['q'].casefold())
+                table={'publication':'research_revision_tags','snippet':'research_snippet_revision_tags',
+                       'note':'research_note_tags'}[kind]
+                condition,values=search_index.field(db,opts['q'],table,'t','tag')
+                tests.append('EXISTS('+tag_query+' AND '+condition+')')
+                p.extend(values)
             where.append('('+' OR '.join(tests)+')')
         if opts['tag']:
             where.append('EXISTS('+tag_query+' AND t.tag=?)');p.append(opts['tag'])

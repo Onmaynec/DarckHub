@@ -205,6 +205,10 @@ class CommunityTests(unittest.TestCase):
         # Симуляция действительно старой, неверсионированной базы v0.3.
         with self.app.storage.connect() as db:
             db.execute('PRAGMA foreign_keys=OFF')
+            from darckhub import search_index
+            search_index.drop_triggers(db)
+            for table in search_index.FIELDS:
+                db.execute('DROP TABLE IF EXISTS '+search_index.name(table))
             for (table,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall():
                 if (table.startswith(('research_','account_','community_','org_')) or
                     table in ('organizations','follows','personal_repo_topics','developer_release_drafts','secret_config','git_operations_applied')):

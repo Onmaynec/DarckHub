@@ -6,6 +6,7 @@ import re
 import time
 from datetime import date, datetime, timedelta, timezone
 
+from . import search_index
 from .access import repository_read_sql, role_for, can_contribute
 from .collaboration import CollaborationError, fail, field, identifier, value
 from .security import consume_attempt
@@ -132,9 +133,11 @@ def listing(db,ctx,tab,query):
     tag_select=('SELECT 1 FROM research_draft_tags t WHERE t.publication_id=p.id' if draft else
                 'SELECT 1 FROM research_revision_tags t WHERE t.publication_id=p.id AND t.revision=p.published_revision')
     if opts['q']:
-        match=opts['q'].casefold()
-        clauses.append("(instr(dh_casefold(v.title),?)>0 OR instr(dh_casefold(v.abstract),?)>0 OR instr(dh_casefold(u.username),?)>0 OR instr(dh_casefold(v.body),?)>0 OR EXISTS("+tag_select+" AND instr(t.tag,?)>0))")
-        params.extend([match]*5)
+        table='research_drafts' if draft else 'research_revisions'
+        match,args=search_index.any_fields(db,opts['q'],[(table,'v',c) for c in ('title','abstract','body')]+[('users','u','username')])
+        tag,args2=search_index.field(db,opts['q'],'research_draft_tags' if draft else 'research_revision_tags','t','tag')
+        clauses.append('('+match+' OR EXISTS('+tag_select+' AND '+tag+'))')
+        params.extend(args+args2)
     if opts['tag']:
         clauses.append('EXISTS('+tag_select+' AND t.tag=?)');params.append(opts['tag'])
     if opts['category']: clauses.append('v.category=?');params.append(opts['category'])

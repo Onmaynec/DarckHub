@@ -8,3 +8,5 @@ browser-artifacts/
 coverage.xml
 secrets.key
 release/
+
+*.dhb

@@ -2,7 +2,7 @@
 import re
 import time
 
-from . import markdown, research as r
+from . import markdown, research as r, search_index
 from .access import can_view, repository_read_sql, role_for, can_contribute
 from .collaboration import fail, identifier, value
 from .security import consume_attempt
@@ -87,8 +87,10 @@ def wiki_rows(db,repo,q=''):
     args=[repo['id']]
     where=' WHERE p.repo_id=?'
     if q:
-        where+=" AND (instr(dh_casefold(v.title),?)>0 OR instr(dh_casefold(p.slug),?)>0 OR instr(dh_casefold(v.body),?)>0)"
-        args.extend([q.casefold()]*3)
+        match,params=search_index.any_fields(db,q,(('research_wiki_revisions','v','title'),
+            ('research_wiki_pages','p','slug'),('research_wiki_revisions','v','body')))
+        where+=' AND '+match
+        args.extend(params)
     return db.execute('SELECT '+WIKI_FIELDS+WIKI_JOIN+where+' ORDER BY dh_casefold(v.title),p.id LIMIT ?',args+[MAX_WIKI]).fetchall()
 
 
@@ -194,8 +196,10 @@ def snippet_rows(db,ctx,query):
     q=r.search_value(query,'q',120);lang=value(query,'language')
     tag=r.search_value(query,'tag',32).casefold()
     if q:
-        clauses.append('(instr(dh_casefold(v.title),?)>0 OR instr(dh_casefold(v.description),?)>0 OR instr(dh_casefold(v.code),?)>0 OR EXISTS(SELECT 1 FROM research_snippet_revision_tags t WHERE t.snippet_id=p.id AND t.revision=p.head_revision AND instr(t.tag,?)>0))')
-        args.extend([q.casefold()]*4)
+        match,params=search_index.any_fields(db,q,[('research_snippet_revisions','v',c) for c in ('title','description','code')])
+        tag_match,tag_args=search_index.field(db,q,'research_snippet_revision_tags','t','tag')
+        clauses.append('('+match+' OR EXISTS(SELECT 1 FROM research_snippet_revision_tags t WHERE t.snippet_id=p.id AND t.revision=p.head_revision AND '+tag_match+'))')
+        args.extend(params+tag_args)
     if lang not in LANGUAGES: lang=''
     if lang:
         clauses.append('v.language=?');args.append(lang)
@@ -319,8 +323,10 @@ def note_rows(db,ctx,query):
     elif folder:
         folder=str(own_folder(db,user,folder));clauses.append('n.folder_id=?');args.append(int(folder))
     if q:
-        clauses.append('(instr(dh_casefold(n.title),?)>0 OR instr(dh_casefold(n.body),?)>0 OR EXISTS(SELECT 1 FROM research_note_tags t WHERE t.note_id=n.id AND instr(dh_casefold(t.tag),?)>0))')
-        args.extend([q.casefold()]*3)
+        match,params=search_index.any_fields(db,q,[('research_notes','n',c) for c in ('title','body')])
+        tag_match,tag_args=search_index.field(db,q,'research_note_tags','t','tag')
+        clauses.append('('+match+' OR EXISTS(SELECT 1 FROM research_note_tags t WHERE t.note_id=n.id AND '+tag_match+'))')
+        args.extend(params+tag_args)
     if tag:
         clauses.append('EXISTS(SELECT 1 FROM research_note_tags t WHERE t.note_id=n.id AND t.tag=?)');args.append(tag)
     where=' WHERE '+' AND '.join(clauses)

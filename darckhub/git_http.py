@@ -4,13 +4,13 @@ import binascii
 import gzip
 import io
 import re
-import subprocess
 import time
 import zlib
 from dataclasses import dataclass
 import os
 
 from .gitstore import MAX_REPO_BYTES, git_env, GitError, safe_ref
+from .git_process import bounded_process, FileBody, ProcessLimit
 from .security import TOKEN, digest, consume_attempt
 from .access import role_for, can_view, can_write_ref, can_issue_token
 from .repository_service import find_repository
@@ -23,7 +23,7 @@ PREFIX = 'dhg_'
 
 @dataclass
 class GitResponse:
-    body: bytes = b''
+    body: bytes | FileBody = b''
     status: str = '200 OK'
     headers: tuple = ()
     mime: str = 'text/plain; charset=utf-8'
@@ -138,25 +138,30 @@ def cgi(git, repo, env, endpoint, service, body, writing, username=None):
           '-c','http.receivepack='+('true' if writing else 'false'),'-c','http.uploadpack=true',
           '-c','receive.denyDeletes=true','-c','receive.denyNonFastForwards=true',
           '-c','receive.fsckObjects=true','-c','receive.maxInputSize='+str(MAX_REQUEST),
+          '-c','pack.threads=1','-c','pack.windowMemory=16m','-c','core.deltaBaseCacheLimit=16m',
           '-c','transfer.hideRefs=refs/','-c','transfer.hideRefs=!refs/heads/',
           '-c','transfer.hideRefs=!refs/tags/','http-backend']
     try:
-        result=subprocess.run(args,input=body,capture_output=True,timeout=30,env=cgi_env)
-    except subprocess.TimeoutExpired:
-        result=response('503 Service Unavailable','Git backend timed out.\n')
+        stream,code=bounded_process(args,body,cgi_env,timeout=30,limit=MAX_REPO_BYTES+MAX_REQUEST+8192)
+    except ProcessLimit:
+        result=response('503 Service Unavailable','Git backend limit exceeded.\n')
         result.uncertain=True
         return result
     except OSError:
         return response('503 Service Unavailable','Git backend unavailable.\n')
-    raw=result.stdout
-    if b'\r\n\r\n' in raw:
-        header,payload=raw.split(b'\r\n\r\n',1)
-    elif b'\n\n' in raw:
-        header,payload=raw.split(b'\n\n',1)
-    else:
-        return response('502 Bad Gateway','Git backend failed.\n')
-    if len(header)>8192 or len(payload)>MAX_REPO_BYTES+MAX_REQUEST:
-        return response('502 Bad Gateway','Git backend response exceeds limits.\n')
+    # A bounded header scan; the pack remains on disk and is sent after SQLite commits.
+    prefix=stream.read(8196)
+    delimiter=b'\r\n\r\n' if b'\r\n\r\n' in prefix else b'\n\n'
+    header,sep,_=prefix.partition(delimiter)
+    def reject(status,message):
+        stream.close()
+        return response(status,message)
+    if not sep or len(header)>8192:
+        return reject('502 Bad Gateway','Invalid Git backend header.\n')
+    offset=len(header)+len(sep)
+    size=stream.seek(0,os.SEEK_END)-offset
+    if size>MAX_REPO_BYTES+MAX_REQUEST:
+        return reject('502 Bad Gateway','Git backend response exceeds limits.\n')
     headers={}
     for line in header.splitlines():
         name, sep, value=line.partition(b':')
@@ -164,13 +169,14 @@ def cgi(git, repo, env, endpoint, service, body, writing, username=None):
             headers[name.lower()]=value.strip().decode('ascii','replace')
     status=headers.get(b'status','200 OK')
     if not re.fullmatch(r'[1-5][0-9]{2} [A-Za-z ]+',status):
-        return response('502 Bad Gateway','Invalid backend response.\n')
+        return reject('502 Bad Gateway','Invalid backend response.\n')
     if not status.startswith('200'):
-        return response(status,'Git operation failed.\n')
+        return reject(status,'Git operation failed.\n')
     expected='application/x-'+service+('-advertisement' if endpoint=='info/refs' else '-result')
-    if result.returncode or headers.get(b'content-type')!=expected:
-        return response('502 Bad Gateway','Invalid Git backend response.\n')
-    return GitResponse(payload,status,mime=expected)
+    if code or headers.get(b'content-type')!=expected:
+        return reject('502 Bad Gateway','Invalid Git backend response.\n')
+    stream.seek(offset)
+    return GitResponse(FileBody(stream,size),status,mime=expected)
 
 
 def handle(git, db, env, path, *, journal=None):
@@ -244,8 +250,13 @@ def handle(git, db, env, path, *, journal=None):
                 return result
             # Git receive-pack may accept only part of a push, even on HTTP 200.
             payload=dict(kind='refs',storage_id=repo['storage_id'],repo_id=repo['id'],updates=updates,time=int(time.time()))
-            journal.reconcile(db,git,payload)
-            journal.applied(db,key)
+            try:
+                journal.reconcile(db,git,payload)
+                journal.applied(db,key)
+            except BaseException:
+                if isinstance(result.body,FileBody):
+                    result.body.close()
+                raise
         elif result.status=='200 OK':
             db.execute('UPDATE repositories SET updated_at=? WHERE id=?',(int(time.time()),repo['id']))
     return result

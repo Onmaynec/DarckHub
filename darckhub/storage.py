@@ -4,7 +4,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-from . import research_schema, account_security, discovery, developer, secrets_store
+from . import research_schema, account_security, discovery, developer, secrets_store, search_index
 from .security import consume_attempt
 from .journal import Journal
 
@@ -229,6 +229,7 @@ class Storage:
         self.repo_root = self.path / "repositories"
         self.repo_root.mkdir(mode=0o700, exist_ok=True)
         self.secret_box = None
+        self.fts_enabled = False
         with self.connect() as db:
             # Один lock и одна транзакция: при ошибке не остаётся половины миграции.
             db.execute('BEGIN IMMEDIATE')
@@ -251,12 +252,14 @@ class Storage:
                 raise sqlite3.DatabaseError('Не найдена обязательная схема; восстановите резервную копию')
             self.secret_box = secrets_store.setup(self.path, db, migrating=version<7)
             self.journal = Journal(self.path, create=version<7)
+            self.fts_enabled = search_index.setup(db)
 
     @contextlib.contextmanager
     def connect(self):
         db = sqlite3.connect(self.path / "darckhub.sqlite3", timeout=10, factory=Connection)
         db.row_factory = sqlite3.Row
         db.secret_box = self.secret_box
+        db.fts_enabled = self.fts_enabled
         db.create_function("dh_casefold",1,lambda text: text.casefold() if text else "",deterministic=True)
         db.execute("PRAGMA foreign_keys=ON")
         try:

@@ -56,7 +56,12 @@ class CollaborationTests(unittest.TestCase):
         path='/git/alice/project.git/info/refs'
         env={'REQUEST_METHOD':'GET','QUERY_STRING':'service='+service,'HTTP_AUTHORIZATION':'Basic '+base64.b64encode((user+':'+secret).encode()).decode()}
         with self.app.storage.connect() as db:
-            return int(handle(self.app.git,db,env,path).status.split()[0])
+            result=handle(self.app.git,db,env,path)
+            try:
+                return int(result.status.split()[0])
+            finally:
+                if hasattr(result.body,'close'):
+                    result.body.close()
 
     def mr(self,client,ref,source=None):
         source=source if source is not None else self.repo()

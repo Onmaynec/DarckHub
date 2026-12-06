@@ -2,6 +2,7 @@
 import hmac
 import sqlite3
 import time
+import threading
 from urllib.parse import parse_qs
 
 from . import views as v
@@ -10,6 +11,7 @@ from . import research as research
 from . import account_security as sec
 from . import discovery, discovery_views as discovery_ui
 from .gitstore import GitStore, GitError
+from .git_process import FileBody
 from .security import (TOKEN, token,
                        password_hash)
 from .storage import Storage
@@ -33,7 +35,8 @@ class Application(AccountRoutes, RepositoryRoutes, CommunityRoutes, ResearchRout
             db.execute("BEGIN IMMEDIATE")
             self.journal.recover(db, self.git, startup=True)
         self.dummy_hash = password_hash(token())
-        self.last_cleanup = 0
+        self.last_cleanup = -float("inf")
+        self.cleanup_lock = threading.Lock()
 
 
     def __call__(self, env, start_response):
@@ -41,6 +44,7 @@ class Application(AccountRoutes, RepositoryRoutes, CommunityRoutes, ResearchRout
         path = env.get("PATH_INFO", "/")
         api = path.startswith("/api/") or path=="/api"
         secure = env.get("wsgi.url_scheme") == "https"
+        response = None
         try:
             if not HOST.fullmatch(env.get("HTTP_HOST", "")):
                 raise HTTPError("400 Bad Request", "Разрешён только локальный адрес")
@@ -67,9 +71,11 @@ class Application(AccountRoutes, RepositoryRoutes, CommunityRoutes, ResearchRout
                 mime = {'logo.webp':'image/webp','style.css':'text/css; charset=utf-8','favicon.svg':'image/svg+xml'}[filename]
                 response = Response((STATIC / filename).read_bytes(), mime=mime)
             else:
-                if time.time() - self.last_cleanup > 300:
-                    self.storage.cleanup()
-                    self.last_cleanup = time.time()
+                if time.monotonic() - self.last_cleanup > 300:
+                    with self.cleanup_lock:
+                        if time.monotonic() - self.last_cleanup > 300:
+                            self.storage.cleanup()
+                            self.last_cleanup = time.monotonic()
                 try:
                     query = parse_qs(env.get('QUERY_STRING',''), keep_blank_values=True, max_num_fields=20)
                 except ValueError:
@@ -92,12 +98,14 @@ class Application(AccountRoutes, RepositoryRoutes, CommunityRoutes, ResearchRout
             ctx.new_cookie = ""
             response = self.json_response({"error":exc.status.split(" ",1)[0]},exc.status) if api else Response(v.information(ctx, exc.status.split(' ',1)[0], f'<p>{v.e(getattr(exc,"message",str(exc)))}</p><a href="/">Вернуться на главную</a>'), exc.status)
         except (GitError, sqlite3.Error, OSError):
+            if response is not None and isinstance(response.body,FileBody):
+                response.body.close()
             ctx.new_cookie = ""
             response = self.json_response({"error":"500"},"500 Internal Server Error") if api else Response(v.information(ctx,"Ошибка", "<p>Операция не выполнена. Проверьте доступность локального хранилища и Git.</p>"), "500 Internal Server Error")
         if isinstance(response, str):
             response = Response(response)
         body = response.body.encode('utf-8') if isinstance(response.body,str) else response.body
-        headers = [("Content-Type",response.mime),("Content-Length",str(len(body))),
+        headers = [("Content-Type",response.mime),("Content-Length",str(body.length if isinstance(body,FileBody) else len(body))),
                    ("Cache-Control","no-store"),("X-Content-Type-Options","nosniff"),
                    ("Referrer-Policy","same-origin"),("X-Frame-Options","DENY"),
                    ("Content-Security-Policy","default-src 'none'; style-src 'self'; img-src 'self'; script-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"),
@@ -105,8 +113,13 @@ class Application(AccountRoutes, RepositoryRoutes, CommunityRoutes, ResearchRout
         if ctx.new_cookie:
             headers.append(("Set-Cookie", f"dh_session={ctx.new_cookie}; Path=/; HttpOnly; SameSite=Strict; Max-Age={ctx.cookie_age}" + ("; Secure" if secure else "")))
         headers.extend(response.headers)
-        start_response(response.status, headers)
-        return [body]
+        try:
+            start_response(response.status, headers)
+        except BaseException:
+            if isinstance(body,FileBody):
+                body.close()
+            raise
+        return body if isinstance(body,FileBody) else [body]
 
 
     def route(self,ctx,db,method,path,query,form):

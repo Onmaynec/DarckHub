@@ -10,12 +10,12 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from urllib.parse import urlencode
-from wsgiref.simple_server import make_server
+from contextlib import closing
 
 from darckhub.app import Application
 from darckhub.git_http import check_receive_commands, request_body, MAX_REQUEST
 import io
-from darckhub.__main__ import QuietHandler
+from darckhub.operations import production_server
 from test_app import Client
 
 
@@ -57,6 +57,10 @@ class GitCoreTests(unittest.TestCase):
             repo=db.execute('SELECT * FROM repositories WHERE name=?',('legacy',)).fetchone()
             db.execute('PRAGMA foreign_keys=OFF')
             core={'users','sessions','repositories','stars','reports','moderation','attempts'}
+            from darckhub import search_index
+            search_index.drop_triggers(db)
+            for table in search_index.FIELDS:
+                db.execute('DROP TABLE IF EXISTS '+search_index.name(table))
             for (table,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall():
                 if table not in core:
                     db.execute(f'DROP TABLE "{table}"')
@@ -108,9 +112,9 @@ class GitCoreTests(unittest.TestCase):
         self.assertNotIn(write,self.alice.request(public+'?tab=access')['body'])
         with self.app.storage.connect() as db:
             self.assertNotIn(write,str(db.execute('SELECT token_hash FROM git_tokens').fetchall()))
-        with make_server('127.0.0.1',0,self.app,handler_class=QuietHandler) as server:
-            worker=threading.Thread(target=server.serve_forever,daemon=True);worker.start()
-            origin=f'http://127.0.0.1:{server.server_port}'
+        with closing(production_server(self.app,0)) as server:
+            worker=threading.Thread(target=server.run,daemon=True);worker.start()
+            origin=f'http://127.0.0.1:{server.effective_port}'
             env={**os.environ,'GIT_TERMINAL_PROMPT':'0','GIT_CONFIG_GLOBAL':os.devnull,'GIT_CONFIG_NOSYSTEM':'1','NO_PROXY':'127.0.0.1'}
             def git(*args,cwd=None,secret=None,ok=True):
                 cmd=['git','-c','credential.helper=','-c','http.proxy=']
@@ -153,4 +157,4 @@ class GitCoreTests(unittest.TestCase):
                     urllib.request.urlopen(url+'/objects/info/packs',timeout=5)
                 self.assertEqual(err.exception.code,404)
             finally:
-                server.shutdown();worker.join(timeout=5)
+                server.task_dispatcher.shutdown();server.close();worker.join(timeout=5)

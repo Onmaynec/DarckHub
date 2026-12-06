@@ -13,6 +13,7 @@ import os
 from .gitstore import MAX_REPO_BYTES, git_env, GitError, safe_ref
 from .security import TOKEN, digest, consume_attempt
 from .access import role_for, can_view, can_write_ref, can_issue_token
+from .repository_service import find_repository
 
 MAX_REQUEST = 8 * 1024 * 1024
 PATH = re.compile(r'/git/([a-z0-9][a-z0-9_-]{2,31})/([a-z0-9][a-z0-9_.-]{0,62})\.git/(info/refs|git-upload-pack|git-receive-pack)\Z')
@@ -26,6 +27,7 @@ class GitResponse:
     status: str = '200 OK'
     headers: tuple = ()
     mime: str = 'text/plain; charset=utf-8'
+    uncertain: bool = False
 
 
 def response(status, message, challenge=False):
@@ -80,6 +82,8 @@ def check_receive_commands(body, role="owner"):
     """Проверяем только pkt-line команд до pack: запрет удаления, перезаписи тегов и чужих namespace."""
     offset=0
     count=0
+    updates=[]
+    seen=set()
     while offset+4<=len(body):
         prefix=body[offset:offset+4]
         if not re.fullmatch(b'[0-9a-fA-F]{4}',prefix):
@@ -88,7 +92,7 @@ def check_receive_commands(body, role="owner"):
         if length==0:
             if not count:
                 raise ValueError('Empty Git receive request.')
-            return
+            return updates
         if not 4<=length<=65520 or offset+length>len(body):
             raise ValueError('Invalid Git packet length.')
         payload=body[offset+4:offset+length].rstrip(b'\n')
@@ -107,6 +111,10 @@ def check_receive_commands(body, role="owner"):
             raise PermissionError('Role cannot modify this branch or tag.')
         if new=='0'*40 or (ref.startswith('refs/tags/') and old!='0'*40):
             raise PermissionError('Ref deletion and tag replacement are disabled.')
+        if ref in seen:
+            raise ValueError('Duplicate Git ref command.')
+        seen.add(ref)
+        updates.append((ref,old,new))
         count+=1
         if count>200:
             raise ValueError('Too many Git receive commands.')
@@ -134,7 +142,11 @@ def cgi(git, repo, env, endpoint, service, body, writing, username=None):
           '-c','transfer.hideRefs=!refs/tags/','http-backend']
     try:
         result=subprocess.run(args,input=body,capture_output=True,timeout=30,env=cgi_env)
-    except (OSError,subprocess.TimeoutExpired):
+    except subprocess.TimeoutExpired:
+        result=response('503 Service Unavailable','Git backend timed out.\n')
+        result.uncertain=True
+        return result
+    except OSError:
         return response('503 Service Unavailable','Git backend unavailable.\n')
     raw=result.stdout
     if b'\r\n\r\n' in raw:
@@ -161,7 +173,7 @@ def cgi(git, repo, env, endpoint, service, body, writing, username=None):
     return GitResponse(payload,status,mime=expected)
 
 
-def handle(git, db, env, path):
+def handle(git, db, env, path, *, journal=None):
     match=PATH.fullmatch(path)
     if not match:
         return response('404 Not Found','Git endpoint not found.\n')
@@ -181,7 +193,7 @@ def handle(git, db, env, path):
     else:
         return response('405 Method Not Allowed','Unsupported Git method.\n')
     writing=service=='git-receive-pack'
-    repo=db.execute('SELECT r.*,u.username FROM repositories r JOIN users u ON u.id=r.owner_id WHERE u.username=? AND r.name=?',(username,name)).fetchone()
+    repo=find_repository(db,username,name)
     auth=credentials(env)
     grant=None; role=None
     if auth and repo:
@@ -214,12 +226,26 @@ def handle(git, db, env, path):
         return response('400 Bad Request',str(exc))
     if writing and method=='POST':
         try:
-            check_receive_commands(body,role)
+            updates=check_receive_commands(body,role)
         except PermissionError as exc:
             return response('403 Forbidden',str(exc))
         except ValueError as exc:
             return response('400 Bad Request',str(exc))
+    if writing and method=='POST' and journal:
+        if any(git.raw_ref(repo['storage_id'], ref) != old for ref, old, new in updates):
+            return response('409 Conflict','Git refs changed. Fetch and retry.\n')
+        key=journal.prepare_refs(db,repo,updates)
     result=cgi(git,repo,env,endpoint,service,body,writing,auth[0] if auth else None)
-    if writing and method=='POST' and result.status=='200 OK':
-        db.execute('UPDATE repositories SET updated_at=? WHERE id=?',(int(time.time()),repo['id']))
+    if writing and method=='POST':
+        if journal:
+            if result.uncertain:
+                # Child Git processes may outlive a timed-out backend. Require a stopped restart.
+                journal.mark_uncertain(key)
+                return result
+            # Git receive-pack may accept only part of a push, even on HTTP 200.
+            payload=dict(kind='refs',storage_id=repo['storage_id'],repo_id=repo['id'],updates=updates,time=int(time.time()))
+            journal.reconcile(db,git,payload)
+            journal.applied(db,key)
+        elif result.status=='200 OK':
+            db.execute('UPDATE repositories SET updated_at=? WHERE id=?',(int(time.time()),repo['id']))
     return result

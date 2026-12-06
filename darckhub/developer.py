@@ -3,6 +3,7 @@ import re
 import time
 
 from .gitstore import OBJECT_ID
+from .access import can_develop
 
 TABLES = {'developer_release_drafts'}
 MIGRATION_6 = """
@@ -31,7 +32,7 @@ DOCS = {
 
 
 def permitted(repo, uid):
-    return repo is not None and not repo['hidden'] and repo['owner_id'] == uid
+    return can_develop(repo, uid)
 
 
 def value(form, key, default=''):

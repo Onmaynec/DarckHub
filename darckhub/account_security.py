@@ -70,7 +70,7 @@ def verify_factor(db, user_id, code):
     if TOKEN.fullmatch(code):
         return db.execute('DELETE FROM account_backup_codes WHERE user_id=? AND code_hash=?',
                           (user_id,digest(code))).rowcount == 1
-    counter = matching_counter(row['secret'],code,row['last_counter'])
+    counter = matching_counter(db.secret_box.open(row['secret']),code,row['last_counter'])
     return counter is not None and db.execute(
         'UPDATE account_totp SET last_counter=? WHERE user_id=? AND last_counter<?',
         (counter,user_id,counter)).rowcount == 1

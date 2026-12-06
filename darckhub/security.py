@@ -10,6 +10,8 @@ REPONAME = re.compile(r"[a-z0-9][a-z0-9_.-]{0,62}\Z")
 TOKEN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
 SALT_BYTES = 16
 SESSION_SECONDS = 12 * 60 * 60
+ANONYMOUS_SECONDS = 15 * 60
+MAX_SESSIONS = 20
 
 
 def digest(value):
@@ -45,8 +47,14 @@ def valid_password(password):
 
 def issue_session(db, user_id):
     secret, csrf = token(), token()
+    now = int(time.time())
+    if user_id is not None:
+        # Keep the new session and at most 19 previous active sessions.
+        db.execute("DELETE FROM sessions WHERE user_id=? AND (expires_at<=? OR token_hash NOT IN "
+                   "(SELECT token_hash FROM sessions WHERE user_id=? AND expires_at>? ORDER BY expires_at DESC,rowid DESC LIMIT ?))",
+                   (user_id, now, user_id, now, MAX_SESSIONS-1))
     db.execute("INSERT INTO sessions VALUES (?,?,?,?)",
-               (digest(secret), user_id, csrf, int(time.time()) + SESSION_SECONDS))
+               (digest(secret), user_id, csrf, now + (SESSION_SECONDS if user_id is not None else ANONYMOUS_SECONDS)))
     return secret, csrf
 
 

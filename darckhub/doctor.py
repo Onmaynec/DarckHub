@@ -7,11 +7,11 @@ import subprocess
 from contextlib import closing
 from pathlib import Path
 
-from . import __version__, research_schema, account_security, discovery, developer
+from . import __version__, research_schema, account_security, discovery, developer, secrets_store
 from .gitstore import git_env
 from .storage import SCHEMA, schema_errors
 
-REQUIRED = set(re.findall(r'CREATE TABLE IF NOT EXISTS (\w+)', SCHEMA)) | research_schema.TABLES | account_security.TABLES | discovery.TABLES | developer.TABLES
+REQUIRED = set(re.findall(r'CREATE TABLE IF NOT EXISTS (\w+)', SCHEMA)) | research_schema.TABLES | account_security.TABLES | discovery.TABLES | developer.TABLES | {"secret_config", "git_operations_applied"}
 
 
 def valid_git(folder, deep=False):
@@ -55,7 +55,7 @@ def diagnose(data_dir, deep=False):
             'git_available':False,'database_readable':False,'quick_check':False,
             'foreign_keys_ok':False,'required_tables_ok':False,'repository_root_exists':(root/'repositories').is_dir(),
             'repositories':None,'missing_or_invalid_repositories':None,
-            'required_schema_ok':False,'schema_errors':[], 'orphan_repositories':None,'deep':deep}
+            'required_schema_ok':False,'schema_errors':[], 'orphan_repositories':None,'deep':deep, 'secrets_ok':False,'journal_ok':False,'pending_git_operations':None}
     if shutil.which('git'):
         try:
             proc=subprocess.run(['git','--version'],capture_output=True,timeout=5,env=git_env())
@@ -74,6 +74,15 @@ def diagnose(data_dir, deep=False):
             report['required_tables_ok']=REQUIRED.issubset(tables)
             report['schema_errors']=schema_errors(db)
             report['required_schema_ok']=not report['schema_errors']
+            report['secrets_ok']=secrets_store.verify(root,db)
+            journal=root/'git-journal.sqlite3'
+            if journal.is_file() and not journal.is_symlink():
+                try:
+                    with closing(sqlite3.connect(journal.as_uri()+'?mode=ro',uri=True,timeout=5)) as sidecar:
+                        report['pending_git_operations']=sidecar.execute('SELECT count(*) FROM intents').fetchone()[0]
+                        report['journal_ok']=sidecar.execute('PRAGMA quick_check(1)').fetchone()==('ok',)
+                except sqlite3.Error:
+                    pass
             if 'repositories' in tables:
                 count=missing=0
                 known=set()
@@ -96,6 +105,7 @@ def diagnose(data_dir, deep=False):
         report['database_readable']=False
     report['ok']=bool(report['git_available'] and report['database_readable'] and report['quick_check'] and
                       report['foreign_keys_ok'] and report['required_tables_ok'] and report['required_schema_ok'] and report['repository_root_exists'] and
+                      report['secrets_ok'] and report['journal_ok'] and report['pending_git_operations']==0 and
                       report['schema']==report['expected_schema'] and report['missing_or_invalid_repositories']==0 and report['orphan_repositories']==0)
     return report
 
@@ -111,6 +121,8 @@ def render(report):
         f"Внешние ключи: {fmt(report['foreign_keys_ok'])}",
         f"Обязательные таблицы: {fmt(report['required_tables_ok'])}",
         f"Обязательная схема: {fmt(report['required_schema_ok'])}",
+        f"Ключ и секреты TOTP: {fmt(report['secrets_ok'])}",
+        f"Журнал Git: {fmt(report['journal_ok'])} · ожидают сверки: {report['pending_git_operations']}",
         f"Каталог Git: {fmt(report['repository_root_exists'])}",
         f"Репозитории: {report['repositories'] if report['repositories'] is not None else 'недоступно'}",
         f"Отсутствующие или некорректные каталоги: {report['missing_or_invalid_repositories'] if report['missing_or_invalid_repositories'] is not None else 'недоступно'}",

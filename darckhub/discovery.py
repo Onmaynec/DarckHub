@@ -2,7 +2,7 @@
 import re
 import unicodedata
 
-from .access import role_for
+from .access import can_personalize
 
 MIGRATION_5 = """
 CREATE TABLE personal_repo_topics (
@@ -54,7 +54,7 @@ def parse_topics(raw):
 
 
 def permitted(db, repo, uid):
-    return not repo['hidden'] and role_for(db, repo, uid) is not None
+    return can_personalize(db, repo, uid)
 
 
 def topics_for(db, repo_id, uid):

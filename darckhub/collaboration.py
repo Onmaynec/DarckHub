@@ -1,8 +1,8 @@
 """Совместная работа: scoped issues, MR с закреплёнными SHA, роли и публичные форки."""
 import time
-import uuid
 
-from .access import role_for
+from .access import can_contribute, can_manage, is_public
+from . import repository_service
 from .gitstore import GitError
 from .security import REPONAME, USERNAME, consume_attempt
 
@@ -48,7 +48,7 @@ def lookup(db,repo_id,kind,item):
 def source_for(db,target,source_id):
     if source_id==target['id']:
         return target
-    if target['visibility']!='public' or target['hidden']:
+    if not is_public(target):
         return None
     return db.execute('''SELECT r.*,u.username FROM repositories r JOIN users u ON u.id=r.owner_id
         JOIN forks f ON f.repo_id=r.id WHERE r.id=? AND f.parent_repo_id=? AND r.visibility='public' AND r.hidden=0''',
@@ -59,9 +59,9 @@ def source_choices(db,git,repo,user,role):
     if not user:
         return []
     sources=[]
-    if role in ('owner','contributor'):
+    if can_contribute(role):
         sources.append(repo)
-    if repo['visibility']=='public' and not repo['hidden']:
+    if is_public(repo):
         sources.extend(db.execute('''SELECT r.*,u.username FROM repositories r JOIN users u ON u.id=r.owner_id
             JOIN forks f ON f.repo_id=r.id WHERE f.parent_repo_id=? AND r.owner_id=? AND r.visibility='public' AND r.hidden=0 LIMIT 100''',
             (repo['id'],user['id'])).fetchall())
@@ -84,11 +84,11 @@ def snapshot(git,target,source,target_ref,source_ref):
     return left,right
 
 
-def operate(db,git,repo,user,role,action,form):
+def operate(db,git,repo,user,role,action,form,*,journal):
     """Возвращает параметры перехода после успешной операции."""
     if not user:
         fail('Войдите в аккаунт','403 Forbidden')
-    now=int(time.time()); rid=repo['id']; uid=user['id']; owner=role=='owner'
+    now=int(time.time()); rid=repo['id']; uid=user['id']; owner=can_manage(role)
     if not consume_attempt(db,'collab:'+str(uid),80,600):
         fail('Слишком много действий, повторите позже','429 Too Many Requests')
     if action in ('member-set','member-remove'):
@@ -116,7 +116,7 @@ def operate(db,git,repo,user,role,action,form):
             db.execute('DELETE FROM git_tokens WHERE repo_id=? AND user_id=?',(rid,member_id))
         return {'tab':'members'}
     if action=='fork':
-        if repo['visibility']!='public' or repo['hidden']:
+        if not is_public(repo):
             fail('Форк доступен только для видимого публичного проекта','403 Forbidden')
         name=value(form,'name').strip().lower()
         if not REPONAME.fullmatch(name) or name.endswith('.git'):
@@ -125,12 +125,11 @@ def operate(db,git,repo,user,role,action,form):
             fail('Такое имя уже занято','409 Conflict')
         if db.execute('SELECT count(*) FROM repositories WHERE owner_id=?',(uid,)).fetchone()[0]>=100:
             fail('Лимит репозиториев достигнут','409 Conflict')
-        sid=uuid.uuid4().hex
-        cursor=db.execute('INSERT INTO repositories(owner_id,name,description,language,visibility,storage_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)',
-                          (uid,name,repo['description'],repo['language'],'public',sid,now,now))
-        db.execute('INSERT INTO forks(repo_id,parent_repo_id) VALUES (?,?)',(cursor.lastrowid,rid))
-        try: git.fork(repo['storage_id'],sid)
-        except GitError as exc: fail(str(exc),'500 Internal Server Error')
+        try:
+            repository_service.create(db, git, journal, user, name, repo['description'],
+                                      repo['language'], 'public', parent=repo)
+        except GitError as exc:
+            fail(str(exc),'500 Internal Server Error')
         return {'fork_path':f'/repo/{user["username"]}/{name}'}
     if action=='issue-create':
         title=field(form,'title',120); body=field(form,'body',6000,False)
@@ -154,7 +153,7 @@ def operate(db,git,repo,user,role,action,form):
         raw=value(form,'source'); source_key,sep,source_ref=raw.partition('|')
         if not sep: fail('Укажите исходную ветку')
         source=source_for(db,repo,identifier(source_key))
-        if not source or (source['id']==rid and role not in ('owner','contributor')) or (source['id']!=rid and source['owner_id']!=uid):
+        if not source or (source['id']==rid and not can_contribute(role)) or (source['id']!=rid and source['owner_id']!=uid):
             fail('Недоступный источник MR','403 Forbidden')
         target_ref=value(form,'target_ref')
         target_oid,source_oid=snapshot(git,repo,source,target_ref,source_ref)
@@ -190,11 +189,13 @@ def operate(db,git,repo,user,role,action,form):
                 # POST должен указывать именно SHA, который пользователь видел в форме проверки.
                 if value(form,'target_oid')!=row['target_oid'] or value(form,'source_oid')!=row['source_oid']:
                     fail('Снимок MR обновился; проверьте его снова','409 Conflict')
+                prepare,finish=journal.ref_callback(db,repo,item) if journal else (None,lambda:None)
                 try:
-                    merged=git.merge_request(repo['storage_id'],source['storage_id'],row['target_ref'],row['source_ref'],row['target_oid'],row['source_oid'],user['username'],item)
+                    merged=git.merge_request(repo['storage_id'],source['storage_id'],row['target_ref'],row['source_ref'],row['target_oid'],row['source_oid'],user['username'],item,before_ref=prepare)
                 except GitError as exc: fail(str(exc),'409 Conflict')
                 db.execute("UPDATE merge_requests SET state='merged',merged_oid=?,updated_at=? WHERE id=?",(merged,now,item))
                 db.execute('UPDATE repositories SET updated_at=? WHERE id=?',(now,rid))
+                finish()
     return {'tab':'merge','item':item}
 
 

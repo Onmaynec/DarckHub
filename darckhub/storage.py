@@ -4,8 +4,9 @@ import sqlite3
 import time
 from pathlib import Path
 
-from . import research_schema, account_security, discovery, developer
+from . import research_schema, account_security, discovery, developer, secrets_store
 from .security import consume_attempt
+from .journal import Journal
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -178,7 +179,7 @@ def execute_schema(db, script):
 def migrations():
     return {1: research_schema.SCHEMA, 2: research_schema.MIGRATION_2,
             3: research_schema.MIGRATION_3, 4: account_security.MIGRATION_4,
-            5: discovery.MIGRATION_5, 6: developer.MIGRATION_6}
+            5: discovery.MIGRATION_5, 6: developer.MIGRATION_6, 7: secrets_store.MIGRATION_7}
 
 
 def schema_objects(db):
@@ -206,6 +207,8 @@ class Connection(sqlite3.Connection):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.attempts_to_preserve = []
+        self.after_commit = []
+        self.secret_box = None
 
     def remember_attempt(self, subject, limit, window):
         self.attempts_to_preserve.append((subject, limit, window))
@@ -225,6 +228,7 @@ class Storage:
         self.path.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.repo_root = self.path / "repositories"
         self.repo_root.mkdir(mode=0o700, exist_ok=True)
+        self.secret_box = None
         with self.connect() as db:
             # Один lock и одна транзакция: при ошибке не остаётся половины миграции.
             db.execute('BEGIN IMMEDIATE')
@@ -245,11 +249,14 @@ class Storage:
                 db.execute(f'PRAGMA user_version={target}')
             if schema_errors(db):
                 raise sqlite3.DatabaseError('Не найдена обязательная схема; восстановите резервную копию')
+            self.secret_box = secrets_store.setup(self.path, db, migrating=version<7)
+            self.journal = Journal(self.path, create=version<7)
 
     @contextlib.contextmanager
     def connect(self):
         db = sqlite3.connect(self.path / "darckhub.sqlite3", timeout=10, factory=Connection)
         db.row_factory = sqlite3.Row
+        db.secret_box = self.secret_box
         db.create_function("dh_casefold",1,lambda text: text.casefold() if text else "",deterministic=True)
         db.execute("PRAGMA foreign_keys=ON")
         try:
@@ -259,6 +266,14 @@ class Storage:
             except Exception:
                 db.preserve_attempts()
                 raise
+            else:
+                # Commit SQLite уже завершён; не удаляем намерение до него.
+                for callback in db.after_commit:
+                    try:
+                        callback()
+                    except sqlite3.Error:
+                        # Повторный запуск удалит запись по маркеру применения.
+                        pass
         finally:
             db.close()
 

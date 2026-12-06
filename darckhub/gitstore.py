@@ -30,7 +30,11 @@ def safe_ref(name):
 
 
 def git_env():
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    # Do not inherit application credentials, API tokens or arbitrary GIT_* overrides.
+    allowed = {'PATH','SYSTEMROOT','SYSTEMDRIVE','WINDIR','COMSPEC','PATHEXT',
+               'TEMP','TMP','TMPDIR','HOME','USERPROFILE','HOMEDRIVE','HOMEPATH',
+               'APPDATA','LOCALAPPDATA','PROGRAMFILES','PROGRAMFILES(X86)','PROGRAMDATA'}
+    env = {k: v for k, v in os.environ.items() if k.upper() in allowed}
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
                GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0", GIT_NO_REPLACE_OBJECTS="1", LC_ALL="C")
     return env
@@ -45,7 +49,7 @@ class GitStore:
             raise GitError("Неверный идентификатор хранилища")
         return self.root / (storage_id + ".git")
 
-    def run(self, folder, *args, data=None, extra_env=None):
+    def run(self, folder, *args, data=None, extra_env=None, strict_stderr=False):
         env = git_env()
         env.update(extra_env or {})
         try:
@@ -53,7 +57,7 @@ class GitStore:
                                      *args], input=data, capture_output=True, timeout=15, env=env)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise GitError("Git недоступен или превышено время операции") from exc
-        if result.returncode:
+        if result.returncode or (strict_stderr and result.stderr):
             raise GitError("Операция Git не выполнена")
         return result.stdout
 
@@ -77,6 +81,22 @@ class GitStore:
             if any(name.startswith(prefix) and safe_ref(name[len(prefix):]) for prefix in ('refs/heads/','refs/tags/')):
                 refs.append(name)
         return refs
+
+    def raw_ref(self, storage_id, ref):
+        if not any(ref.startswith(prefix) and safe_ref(ref[len(prefix):])
+                   for prefix in ('refs/heads/', 'refs/tags/')):
+            raise GitError('Недопустимый ref в журнале')
+        folder = self.folder(storage_id)
+        rows = self.run(folder, 'for-each-ref', '--format=%(objectname) %(refname)', ref,
+                        strict_stderr=True).decode('ascii').splitlines()
+        for row in rows:
+            oid, name = row.split(' ', 1)
+            if name == ref:
+                if not OBJECT_ID.fullmatch(oid):
+                    raise GitError('Недопустимый объект Git')
+                self.run(folder, 'cat-file', '-e', oid)
+                return oid
+        return '0' * 40
 
     def resolve(self, storage_id, ref="refs/heads/main"):
         if ref not in self.refs(storage_id):
@@ -109,7 +129,7 @@ class GitStore:
         if self.size(storage_id) >= MAX_REPO_BYTES:
             raise GitError("Достигнут лимит объёма репозитория")
 
-    def create_ref(self, storage_id, kind, name, source):
+    def create_ref(self, storage_id, kind, name, source, before_ref=None):
         self.check_write(storage_id)
         if kind not in ('branch','tag') or not safe_ref(name):
             raise GitError("Недопустимое имя ветки или тега")
@@ -119,6 +139,8 @@ class GitStore:
         oid = self.resolve(storage_id, source)
         if ref in self.refs(storage_id):
             raise GitError("Ветка или тег с таким именем уже существуют")
+        if before_ref:
+            before_ref(ref, '0' * len(oid), oid)
         self.run(folder, 'update-ref', ref, oid, '0' * len(oid))
         return ref
 
@@ -212,7 +234,7 @@ class GitStore:
         return stat[:24000],patch[:MAX_FILE].decode('utf-8','replace'),truncated
 
     def commit_file(self, storage_id, username, path, content, message, initial=False,
-                    expected_head=None, ref="refs/heads/main"):
+                    expected_head=None, ref="refs/heads/main", before_ref=None):
         if not safe_path(path) or len(content.encode("utf-8")) > MAX_FILE:
             raise GitError("Недопустимый путь или размер файла")
         if not message.strip() or len(message) > 160 or "\n" in message or "\r" in message:
@@ -243,6 +265,8 @@ class GitStore:
             if parent:
                 args.extend(["-p", parent])
             commit = self.run(folder, *args, extra_env=env).decode().strip()
+            if before_ref:
+                before_ref(ref, parent or "0" * len(commit), commit)
             self.run(folder, "update-ref", ref, commit, parent or "0" * len(commit), extra_env=env)
             return commit
 
@@ -294,7 +318,7 @@ class GitStore:
             return self.diff_objects(folder,base,source_oid)
 
     def merge_request(self, target_id, source_id, target_ref, source_ref,
-                      expected_target, expected_source, username, number):
+                      expected_target, expected_source, username, number, before_ref=None):
         """Слияние рассмотренного снимка. CAS защищает целевую ветку; конфликт не меняет refs."""
         if not target_ref.startswith('refs/heads/') or not source_ref.startswith('refs/heads/'):
             raise GitError('MR может объединять только ветки')
@@ -327,5 +351,7 @@ class GitStore:
                             '-m',f'Merge request #{number}',extra_env=env).decode().strip()
         if not OBJECT_ID.fullmatch(merged):
             raise GitError('Не удалось создать коммит слияния')
+        if before_ref:
+            before_ref(target_ref, expected_target, merged)
         self.run(folder,'update-ref',target_ref,merged,expected_target)
         return merged

@@ -202,10 +202,15 @@ class CommunityTests(unittest.TestCase):
         sid=self.scalar('SELECT storage_id FROM repositories')
         original=self.app.git.head(sid)
         self.post(self.alice,'/repo/alice/legacy/issue-create',{'title':'Old issue','body':'legacy issue'})
-        # Симуляция базы v0.3: удалить только таблицы v0.4, затем перезапустить.
+        # Симуляция действительно старой, неверсионированной базы v0.3.
         with self.app.storage.connect() as db:
-            for table in ('community_moderation','community_reports','org_projects','org_team_members','org_teams','org_invites','org_members','organizations','community_comments','community_threads','follows'):
-                db.execute('DROP TABLE '+table)
+            db.execute('PRAGMA foreign_keys=OFF')
+            for (table,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall():
+                if (table.startswith(('research_','account_','community_','org_')) or
+                    table in ('organizations','follows','personal_repo_topics','developer_release_drafts')):
+                    db.execute(f'DROP TABLE "{table}"')
+            db.execute('DROP INDEX account_sessions_user')
+            db.execute('PRAGMA user_version=0')
         upgraded=Application(Path(self.temp.name));self.app=upgraded
         self.alice.app=upgraded;self.guest.app=upgraded
         self.assertEqual(upgraded.git.head(sid),original)

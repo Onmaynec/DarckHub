@@ -122,45 +122,71 @@ class GitStore:
         self.run(folder, 'update-ref', ref, oid, '0' * len(oid))
         return ref
 
-    def files_at(self, storage_id, oid):
+    def file_page(self, storage_id, oid, page=1):
         if not OBJECT_ID.fullmatch(oid):
             raise GitError("Некорректный объект Git")
-        result = []
-        for entry in self.run(self.folder(storage_id), "ls-tree", "-r", "-z", oid).split(b"\0"):
+        page=max(1,page)
+        # Count eligible regular files across the whole tree; retain only a bounded page.
+        entries = self.run(self.folder(storage_id), "ls-tree", "-r", "-z", oid)
+        total = 0
+        result, last_page = [], []
+        for entry in entries.split(b"\0"):
             if not entry:
                 continue
             metadata, path = entry.split(b"\t", 1)
             mode, kind, blob = metadata.decode().split()
-            if kind == "blob" and mode in ("100644", "100755"):
-                try:
-                    name = path.decode('utf-8')
-                except UnicodeDecodeError:
-                    continue
-                if any(ord(c)<32 or ord(c)==127 for c in name):
-                    continue
+            if kind != "blob" or mode not in ("100644", "100755"):
+                continue
+            try:
+                name = path.decode('utf-8')
+            except UnicodeDecodeError:
+                continue
+            if any(ord(c)<32 or ord(c)==127 for c in name):
+                continue
+            if total % MAX_FILES == 0:
+                last_page = []
+            last_page.append((name, blob))
+            if (page-1)*MAX_FILES <= total < page*MAX_FILES:
                 result.append((name, blob))
-                if len(result) >= MAX_FILES:
-                    break
-        return result
+            total += 1
+        pages = max(1, (total + MAX_FILES - 1) // MAX_FILES)
+        return (last_page if page>pages else result), total, min(page,pages)
+
+    def files_at(self, storage_id, oid):
+        return self.file_page(storage_id, oid)[0]
 
     def files(self, storage_id, ref="refs/heads/main"):
         return self.files_at(storage_id, self.resolve(storage_id, ref))
 
+    def file_entry(self, storage_id, oid, path):
+        # Literal exact match, not a Git pathspec or revision expression.
+        if not OBJECT_ID.fullmatch(oid) or not path or any(ord(c)<32 or ord(c)==127 for c in path):
+            return None
+        raw = self.run(self.folder(storage_id), "--literal-pathspecs", "ls-tree", "--full-tree", "-z", oid, "--", path)
+        for entry in raw.split(b"\0"):
+            if entry:
+                metadata, name = entry.split(b"\t",1)
+                if name == path.encode('utf-8'):
+                    mode, kind, blob = metadata.decode().split()
+                    return mode, kind, blob
+        return None
+
     def read_at(self, storage_id, path, oid):
-        for filename, blob in self.files_at(storage_id, oid):
-            if filename == path and OBJECT_ID.fullmatch(blob):
-                folder = self.folder(storage_id)
-                size = int(self.run(folder, "cat-file", "-s", blob))
-                if size > MAX_FILE:
-                    raise GitError("Файл слишком большой для просмотра")
-                raw = self.run(folder, "cat-file", "blob", blob)
-                if b"\0" in raw:
-                    raise GitError("Двоичные файлы пока не отображаются")
-                try:
-                    return raw.decode("utf-8")
-                except UnicodeDecodeError:
-                    raise GitError("Файл не является текстом UTF-8")
-        raise GitError("Файл не найден")
+        entry = self.file_entry(storage_id, oid, path)
+        if not entry or entry[0] not in ('100644','100755') or entry[1]!='blob' or not OBJECT_ID.fullmatch(entry[2]):
+            raise GitError("Файл не найден")
+        folder = self.folder(storage_id)
+        blob = entry[2]
+        size = int(self.run(folder, "cat-file", "-s", blob))
+        if size > MAX_FILE:
+            raise GitError("Файл слишком большой для просмотра")
+        raw = self.run(folder, "cat-file", "blob", blob)
+        if b"\0" in raw:
+            raise GitError("Двоичные файлы пока не отображаются")
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise GitError("Файл не является текстом UTF-8")
 
     def read(self, storage_id, path, ref="refs/heads/main"):
         return self.read_at(storage_id,path,self.resolve(storage_id,ref))
@@ -199,6 +225,10 @@ class GitStore:
         parent = None if initial else self.head(storage_id,ref)
         if not initial and expected_head != parent:
             raise GitError("Ветка изменилась. Откройте редактор заново.")
+        existing = self.file_entry(storage_id, parent, path) if parent else None
+        if existing and (existing[0] not in ('100644','100755') or existing[1] != 'blob'):
+            raise GitError("Редактор не изменяет специальные Git-объекты")
+        mode = existing[0] if existing else '100644'
         with tempfile.TemporaryDirectory(dir=self.root) as temp:
             env = {"GIT_INDEX_FILE": str(Path(temp) / "index"),
                    "GIT_AUTHOR_NAME": username, "GIT_COMMITTER_NAME": username,
@@ -207,7 +237,7 @@ class GitStore:
             if parent:
                 self.run(folder, "read-tree", parent, extra_env=env)
             oid = self.run(folder, "hash-object", "-w", "--stdin", data=content.encode(), extra_env=env).decode().strip()
-            self.run(folder, "update-index", "--add", "--cacheinfo", f"100644,{oid},{path}", extra_env=env)
+            self.run(folder, "update-index", "--add", "--cacheinfo", f"{mode},{oid},{path}", extra_env=env)
             tree = self.run(folder, "write-tree", extra_env=env).decode().strip()
             args = ["commit-tree", tree, "-m", message]
             if parent:

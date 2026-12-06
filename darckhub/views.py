@@ -16,6 +16,24 @@ def url(path, **params):
     return e(path + ("?" + urlencode(params) if params else ""))
 
 
+def page_number(raw):
+    try:
+        return max(1, min(1000000, int(raw)))
+    except (ValueError,TypeError):
+        return 1
+
+
+def pagination(path, current_page, total, size, parameter='page', **params):
+    page=current_page
+    pages=max(1,(total+size-1)//size)
+    links=[]
+    if page>1:
+        links.append(f'<a class="button quiet" href="{url(path,**params,**{parameter:page-1})}">Назад</a>')
+    if page<pages:
+        links.append(f'<a class="button quiet" href="{url(path,**params,**{parameter:page+1})}">Далее</a>')
+    return f'<div class="pagination"><span class="muted">{total} · страница {page} / {pages}</span><div>{"".join(links)}</div></div>'
+
+
 def repo_url(repo):
     return "/repo/" + quote(repo["username"], safe="") + "/" + quote(repo["name"], safe="")
 
@@ -77,7 +95,7 @@ def layout(ctx, title, body, active="", *, locale="ru"):
         search_form=f'<form class="global-search" method="get" action="/"><input name="q" type="search" maxlength="120" aria-label="Поиск репозиториев" placeholder="Поиск репозиториев…"><button class="search-submit" type="submit" aria-label="Найти репозиторий">{icon("search")}</button></form>'
     return f'''<!doctype html><html lang="{locale}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark"><meta name="description" content="{t("DarckHub — независимая платформа разработки","DarckHub — independent development platform")}"><title>{e(title)} — DarckHub</title><link rel="icon" href="/static/favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="/static/style.css"></head><body>
 <a class="skip" href="#content">{t("Перейти к содержимому","Skip to content")}</a><header class="topbar"><a class="brand" href="/" aria-label="{t("DarckHub, главная","DarckHub, home")}"><img src="/static/logo.webp" alt="DarckHub"></a><nav aria-label="{t("Основная навигация","Main navigation")}">{nav}</nav>{search_form}<div class="account">{account}</div></header>
-<div class="statusbar"><span><i class="status-dot"></i>{t("Локальный режим","Local mode")}</span><span class="status-detail">Code hosting / Research / Community</span><span class="version">DarckHub v{__version__} · Developer Ecosystem</span></div>
+<div class="statusbar"><span><i class="status-dot"></i>{t("Локальный режим","Local mode")}</span><span class="status-detail">Code hosting / Research / Community</span><span class="version">DarckHub v{__version__} · Reliability &amp; Bugfix</span></div>
 <main id="content" class="content">{body}</main><footer><a class="footer-brand" href="/"><img alt="" src="/static/favicon.svg">DarckHub</a><span>{t("Независимая платформа разработки","Independent development platform")}</span><div class="footer-links"><a href="/docs">{t("Документация","Documentation")}</a><a href="/privacy">{t("Приватность","Privacy")}</a><a href="/guidelines">{t("Правила","Guidelines")}</a><a href="/status">{t("Статус","Status")}</a></div></footer></body></html>'''
 
 
@@ -140,7 +158,7 @@ def new_repo(ctx, error=""):
 TOKEN_PATTERN = re.compile(r"(//.*|\#.*|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|\b(?:fn|pub|struct|use|impl|let|mut|return|if|else|for|while|match|import|from|def|class|const|var|function|true|false|None|self|async|await)\b|\b(?:0x[0-9a-fA-F]+|[0-9]+)\b)")
 
 def highlight(line, filename):
-    if not filename or not filename.endswith(('.rs','.py','.js','.ts','.go','.c','.cpp','.java','.sh')):
+    if len(line)>512 or not filename or not filename.endswith(('.rs','.py','.js','.ts','.go','.c','.cpp','.java','.sh')):
         return e(line)
     output = []
     start = 0
@@ -167,7 +185,7 @@ def git_secret(ctx, repo, secret):
     return layout(ctx,'Токен Git',f'<div class="auth-wrap wide"><section class="panel auth"><div class="eyebrow">DARCKHUB / GIT ACCESS</div><h1>Токен создан</h1><div class="alert warning">Сохраните его сейчас. Этот токен не показывается повторно. Используйте его вместо пароля Git, не добавляйте в URL или файлы проекта.</div><pre class="recovery-code">{e(secret)}</pre><a class="button primary" href="{url(path,tab="access")}">К Git-доступу</a></section></div>','repos')
 
 
-def repository(ctx, repo, files, filename, content, history, starred=False, tab="code", error="", *, refs, ref, compare=None, tokens=(), role=None, collab_html="", fork_parent=None, bookmark_html=""):
+def repository(ctx, repo, files, filename, content, history, starred=False, tab="code", error="", *, refs, ref, compare=None, tokens=(), role=None, collab_html="", fork_parent=None, bookmark_html="", file_count=None, files_page=1, file_page_params=None):
     path = repo_url(repo)
     owner = role=='owner'
     writable = can_write_ref(role,ref) and ref.startswith('refs/heads/')
@@ -180,9 +198,12 @@ def repository(ctx, repo, files, filename, content, history, starred=False, tab=
     if writable:
         actions += f'<a class="button primary" href="{url(path+"/edit",ref=ref)}">{icon("plus")} Файл</a>'
     actions += f'<a class="button quiet" href="{url(path,tab="access",ref=ref)}">{icon("branch")} Clone / Push</a>'
-    tree = "".join(f'<a class="file-link {"selected" if f==filename else ""}" href="{url(path,file=f,ref=ref)}">{icon("file")}<span>{e(f)}</span></a>' for f,_ in files)
+    tree = "".join(f'<a class="file-link {"selected" if f==filename else ""}" href="{url(path,file=f,ref=ref,files_page=files_page)}">{icon("file")}<span>{e(f)}</span></a>' for f,_ in files)
     selector=f'<form class="stack ref-selector" action="{path}" method="get"><label>Ветка / тег<select name="ref">{ref_options(refs,ref)}</select></label><button type="submit">Открыть</button></form>'
-    left = panel("Файлы репозитория", selector+f'<div class="file-tree">{tree}</div>')
+    from .gitstore import MAX_FILES
+    file_count=len(files) if file_count is None else file_count
+    left = panel("Файлы репозитория", selector+f'<div class="file-tree">{tree}</div>'+
+                 pagination(path,files_page,file_count,MAX_FILES,'files_page',**(file_page_params or {'ref':ref,'tab':tab})))
     if tab in ("issues","merge","members"):
         body=f'<div class="git-section">{collab_html}</div>'
     elif tab == 'commits':
@@ -210,7 +231,7 @@ def repository(ctx, repo, files, filename, content, history, starred=False, tab=
             code_rows += '<p class="muted">Показаны первые 2000 строк.</p>'
         edit = f'<a class="button quiet" href="{url(path+"/edit",file=filename,ref=ref)}">Редактировать</a>' if writable and filename and not error else ''
         body = f'<div class="filebar"><span>{icon("file")} {e(filename or "Файл")}</span>{edit}</div>{error_box(error)}<div class="code-view" tabindex="0" aria-label="Содержимое файла">{code_rows or "<p class=muted>Файл пуст.</p>"}</div>'
-    right = panel("О репозитории", f'<p>{e(repo["description"] or "Без описания")}</p><span class="tag">{e(repo["language"])}</span><div class="info-list"><span>{icon("user")} <a href="/u/{e(repo["username"])}">{e(repo["username"])}</a></span><span>{icon("clock")} {date(repo["updated_at"])}</span><span>{icon("file")} {len(files)} файлов</span><span>{icon("branch")} {sum(r.startswith("refs/heads/") for r in refs)} веток · {sum(r.startswith("refs/tags/") for r in refs)} тегов</span></div>')
+    right = panel("О репозитории", f'<p>{e(repo["description"] or "Без описания")}</p><span class="tag">{e(repo["language"])}</span><div class="info-list"><span>{icon("user")} <a href="/u/{e(repo["username"])}">{e(repo["username"])}</a></span><span>{icon("clock")} {date(repo["updated_at"])}</span><span>{icon("file")} {file_count} файлов</span><span>{icon("branch")} {sum(r.startswith("refs/heads/") for r in refs)} веток · {sum(r.startswith("refs/tags/") for r in refs)} тегов</span></div>')
     if owner and not repo['hidden']:
         right += panel("Разработчику",f'<p class="muted">Личный план приёмки проекта.</p><a class="list-link" href="{path}/developer">{icon("file")} Подготовка релиза</a>')
     if role and not repo['hidden']:

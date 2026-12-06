@@ -50,7 +50,7 @@ def issue_session(db, user_id):
     return secret, csrf
 
 
-def consume_attempt(db, subject, limit=8, window=600):
+def consume_attempt(db, subject, limit=8, window=600, *, remember=True):
     now = int(time.time())
     row = db.execute("SELECT count, window_start FROM attempts WHERE subject=?", (subject,)).fetchone()
     if row and row["window_start"] > now - window:
@@ -59,4 +59,6 @@ def consume_attempt(db, subject, limit=8, window=600):
         db.execute("UPDATE attempts SET count=count+1 WHERE subject=?", (subject,))
     else:
         db.execute("INSERT OR REPLACE INTO attempts VALUES (?,1,?)", (subject, now))
+    if remember and hasattr(db, "remember_attempt"):
+        db.remember_attempt(subject, limit, window)
     return True

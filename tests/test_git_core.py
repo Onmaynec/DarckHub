@@ -55,7 +55,13 @@ class GitCoreTests(unittest.TestCase):
         self.alice.create_repo('legacy','private')
         with self.app.storage.connect() as db:
             repo=db.execute('SELECT * FROM repositories WHERE name=?',('legacy',)).fetchone()
-            db.execute('DROP TABLE git_tokens')  # схема v0.1.0 не содержала эту таблицу
+            db.execute('PRAGMA foreign_keys=OFF')
+            core={'users','sessions','repositories','stars','reports','moderation','attempts'}
+            for (table,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall():
+                if table not in core:
+                    db.execute(f'DROP TABLE "{table}"')
+            db.execute('DROP INDEX account_sessions_user')
+            db.execute('PRAGMA user_version=0')  # фактическая схема v0.1.0
         original=self.app.git.head(repo['storage_id'])
         upgraded=Application(self.root/'data')
         self.assertEqual(upgraded.git.head(repo['storage_id']),original)

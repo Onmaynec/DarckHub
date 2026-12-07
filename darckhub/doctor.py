@@ -8,7 +8,9 @@ from contextlib import closing
 from pathlib import Path
 
 from . import __version__, research_schema, account_security, discovery, developer, secrets_store
-from .gitstore import git_env
+from .gitstore import git_env, GIT_CONFIG
+from .git_process import capture
+from .git_limits import isolation_mode
 from .storage import SCHEMA, schema_errors
 
 REQUIRED = set(re.findall(r'CREATE TABLE IF NOT EXISTS (\w+)', SCHEMA)) | research_schema.TABLES | account_security.TABLES | discovery.TABLES | developer.TABLES | {"secret_config", "git_operations_applied"}
@@ -19,9 +21,7 @@ def valid_git(folder, deep=False):
             not (folder/'HEAD').is_file() or not (folder/'objects').is_dir()):
         return False
     def run(*args, output=True, data=None):
-        return subprocess.run(['git',f'--git-dir={folder}','-c','core.hooksPath='+os.devnull,*args],
-                              input=data,stdout=subprocess.PIPE if output else subprocess.DEVNULL,
-                              stderr=subprocess.PIPE if output else subprocess.DEVNULL,timeout=30 if deep else 5,env=git_env())
+        return capture(['git',f'--git-dir={folder}',*GIT_CONFIG,*args],data,git_env(),timeout=30 if deep else 5)
     try:
         bare=run('rev-parse','--is-bare-repository')
         head=run('symbolic-ref','HEAD')
@@ -52,13 +52,14 @@ def valid_git(folder, deep=False):
 def diagnose(data_dir, deep=False):
     root=Path(data_dir).resolve()
     report={'version':__version__,'expected_schema':research_schema.SCHEMA_VERSION,'schema':None,
+            'git_isolation':isolation_mode(),'staging_leftovers':len(list(root.glob('.dh-stage-*'))),
             'git_available':False,'database_readable':False,'quick_check':False,
             'foreign_keys_ok':False,'required_tables_ok':False,'repository_root_exists':(root/'repositories').is_dir(),
             'repositories':None,'missing_or_invalid_repositories':None,
             'required_schema_ok':False,'schema_errors':[], 'orphan_repositories':None,'deep':deep, 'secrets_ok':False,'journal_ok':False,'pending_git_operations':None}
     if shutil.which('git'):
         try:
-            proc=subprocess.run(['git','--version'],capture_output=True,timeout=5,env=git_env())
+            proc=capture(['git','--version'],None,git_env(),timeout=5)
             report['git_available']=proc.returncode==0
         except (OSError,subprocess.TimeoutExpired):
             pass
@@ -114,7 +115,8 @@ def render(report):
     fmt=lambda value:'OK' if value else 'НЕ ПРОЙДЕНО'
     return '\n'.join([
         f"DarckHub {report['version']} · локальная диагностика",
-        f"Git: {fmt(report['git_available'])}",
+        f"Git: {fmt(report['git_available'])} · {report['git_isolation']}",
+        f"Временные Git-каталоги: {report['staging_leftovers']} (проверяйте при остановленном сервере)",
         f"SQLite: {fmt(report['database_readable'])}",
         f"Схема: {report['schema'] if report['schema'] is not None else 'недоступна'} / {report['expected_schema']}",
         f"Проверка структуры SQLite: {fmt(report['quick_check'])}",

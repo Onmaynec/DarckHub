@@ -9,7 +9,8 @@ import zlib
 from dataclasses import dataclass
 import os
 
-from .gitstore import MAX_REPO_BYTES, git_env, GitError, safe_ref
+from .gitstore import MAX_REPO_BYTES, GIT_CONFIG, GitStore, git_env, GitError, QuotaError, safe_ref
+from .git_pack import inspect_pack, PackLimit
 from .git_process import bounded_process, FileBody, ProcessLimit
 from .security import TOKEN, digest, consume_attempt
 from .access import role_for, can_view, can_write_ref, can_issue_token
@@ -78,7 +79,7 @@ def request_body(env):
     return data
 
 
-def check_receive_commands(body, role="owner"):
+def check_receive_commands(body, role="owner", *, with_offset=False):
     """Проверяем только pkt-line команд до pack: запрет удаления, перезаписи тегов и чужих namespace."""
     offset=0
     count=0
@@ -92,7 +93,7 @@ def check_receive_commands(body, role="owner"):
         if length==0:
             if not count:
                 raise ValueError('Empty Git receive request.')
-            return updates
+            return (updates, offset+4) if with_offset else updates
         if not 4<=length<=65520 or offset+length>len(body):
             raise ValueError('Invalid Git packet length.')
         payload=body[offset+4:offset+length].rstrip(b'\n')
@@ -134,11 +135,11 @@ def cgi(git, repo, env, endpoint, service, body, writing, username=None):
         cgi_env['REMOTE_USER']=username
     if env.get('HTTP_GIT_PROTOCOL') in ('version=1','version=2'):
         cgi_env['HTTP_GIT_PROTOCOL']=env['HTTP_GIT_PROTOCOL']
-    args=['git','-c','core.hooksPath='+os.devnull,'-c','http.getanyfile=false',
+    args=['git',*GIT_CONFIG,'-c','http.getanyfile=false',
           '-c','http.receivepack='+('true' if writing else 'false'),'-c','http.uploadpack=true',
           '-c','receive.denyDeletes=true','-c','receive.denyNonFastForwards=true',
           '-c','receive.fsckObjects=true','-c','receive.maxInputSize='+str(MAX_REQUEST),
-          '-c','pack.threads=1','-c','pack.windowMemory=16m','-c','core.deltaBaseCacheLimit=16m',
+          '-c','receive.unpackLimit=1','-c','receive.advertisePushOptions=false',
           '-c','transfer.hideRefs=refs/','-c','transfer.hideRefs=!refs/heads/',
           '-c','transfer.hideRefs=!refs/tags/','http-backend']
     try:
@@ -217,46 +218,76 @@ def handle(git, db, env, path, *, journal=None):
         return response('403 Forbidden','Write token required.\n')
     if writing and not consume_attempt(db,'git-write:'+str(repo['id']),60,600):
         return response('429 Too Many Requests','Too many Git requests.\n')
-    if writing:
-        try:
-            # Запас перед приёмом pack; не является строгой дисковой квотой.
-            if git.size(repo['storage_id'])>MAX_REPO_BYTES-MAX_REQUEST:
-                return response('413 Payload Too Large','Repository storage limit reached.\n')
-        except (GitError,OSError):
-            return response('503 Service Unavailable','Repository unavailable.\n')
     try:
         body=request_body(env) if method=='POST' else b''
     except OverflowError as exc:
         return response('413 Payload Too Large',str(exc))
     except ValueError as exc:
         return response('400 Bad Request',str(exc))
-    if writing and method=='POST':
-        try:
-            updates=check_receive_commands(body,role)
-        except PermissionError as exc:
-            return response('403 Forbidden',str(exc))
-        except ValueError as exc:
-            return response('400 Bad Request',str(exc))
-    if writing and method=='POST' and journal:
-        if any(git.raw_ref(repo['storage_id'], ref) != old for ref, old, new in updates):
+    if not (writing and method=='POST'):
+        return cgi(git,repo,env,endpoint,service,body,writing,auth[0] if auth else None)
+    try:
+        updates, offset=check_receive_commands(body,role,with_offset=True)
+        inspect_pack(body[offset:])
+    except PermissionError as exc:
+        return response('403 Forbidden',str(exc))
+    except PackLimit as exc:
+        return response('413 Payload Too Large',str(exc))
+    except ValueError as exc:
+        return response('400 Bad Request',str(exc))
+    sid=repo['storage_id']
+    result=None
+    key=None
+    try:
+        if any(git.raw_ref(sid,ref)!=old for ref,old,new in updates):
             return response('409 Conflict','Git refs changed. Fetch and retry.\n')
-        key=journal.prepare_refs(db,repo,updates)
-    result=cgi(git,repo,env,endpoint,service,body,writing,auth[0] if auth else None)
-    if writing and method=='POST':
-        if journal:
-            if result.uncertain:
-                # Child Git processes may outlive a timed-out backend. Require a stopped restart.
-                journal.mark_uncertain(key)
+        with git.stage(sid) as work:
+            staged=GitStore(work.parent)
+            result=cgi(staged,repo,env,endpoint,service,body,True,auth[0])
+            if result.status!='200 OK':
+                # A failed backend has no access to the live refs.
                 return result
-            # Git receive-pack may accept only part of a push, even on HTTP 200.
-            payload=dict(kind='refs',storage_id=repo['storage_id'],repo_id=repo['id'],updates=updates,time=int(time.time()))
-            try:
+            accepted=[]
+            for ref,old,new in updates:
+                actual=staged.raw_ref(sid,ref)
+                if actual==new and new!=old:
+                    accepted.append((ref,old,new))
+                elif actual!=old:
+                    raise GitError('Unexpected staged ref')
+            if not accepted:
+                return result
+            # Verify only the intended refs were changed (including non-visible namespaces).
+            def all_refs(folder):
+                rows=git.run(folder,'for-each-ref','--format=%(refname) %(objectname)').decode('ascii').splitlines()
+                return dict(row.split(' ',1) for row in rows)
+            expected=all_refs(git.folder(sid))
+            for ref,old,new in accepted:
+                expected[ref]=new
+            if all_refs(work)!=expected:
+                raise GitError('Unexpected staged refs')
+            git.promote(work,git.folder(sid),len(accepted))
+            if journal:
+                key=journal.prepare_refs(db,repo,accepted)
+            git.publish_refs(sid,accepted)
+            if journal:
+                payload=dict(kind='refs',storage_id=sid,repo_id=repo['id'],updates=accepted,time=int(time.time()))
                 journal.reconcile(db,git,payload)
                 journal.applied(db,key)
-            except BaseException:
-                if isinstance(result.body,FileBody):
-                    result.body.close()
-                raise
-        elif result.status=='200 OK':
-            db.execute('UPDATE repositories SET updated_at=? WHERE id=?',(int(time.time()),repo['id']))
-    return result
+            else:
+                db.execute('UPDATE repositories SET updated_at=? WHERE id=?',(int(time.time()),repo['id']))
+            return result
+    except (GitError,OSError) as exc:
+        if result and isinstance(result.body,FileBody):
+            result.body.close()
+        if key is not None:
+            # Do not acknowledge success if the live transaction is uncertain.
+            # The journal must be reconciled after a stopped restart.
+            journal.mark_uncertain(key)
+            raise
+        if isinstance(exc,QuotaError):
+            return response('413 Payload Too Large','Repository storage limit reached.\n')
+        return response('503 Service Unavailable','Repository unavailable.\n')
+    except BaseException:
+        if result and isinstance(result.body,FileBody):
+            result.body.close()
+        raise

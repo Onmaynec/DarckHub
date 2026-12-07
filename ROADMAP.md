@@ -15,7 +15,8 @@
 | v0.8.1 | Reliability & Bugfix | [Исправления аудита](https://github.com/Onmaynec/DarckHub/issues?q=is%3Aissue+label%3Av0.8.1), без изменения схемы 6 |
 | v0.8.2 | Architecture & Security | [Архитектура и защищённое хранилище](docs/RELIABILITY.md); CI и правила участия; схема 7 |
 | v0.9.0 | Infrastructure & Beta | [Waitress, backup/restore, наблюдаемость, ограниченный Git и FTS](docs/OPERATIONS.md), схема 7; hard-quota и изоляция не завершены |
-| v0.9.1–0.9.4 | Продолжение beta | Системная изоляция Git и квоты (#23), жизненный цикл Git (#26), Research (#27), collaboration (#28), RU/EN и доступность (#31), сравнительный ADR (#34) |
+| v0.9.1 | Git Isolation & Resource Management | [Лимиты процессов, pack, логическая квота и staged writes](docs/GIT-ISOLATION.md), частично #23; физические квоты и проверка делегированного cgroup на стенде остаются открыты |
+| v0.9.2–0.9.4 | Продолжение beta | Жизненный цикл Git (#26), Research (#27), collaboration (#28), RU/EN и доступность (#31), сравнительный ADR (#34) |
 | v0.9.5 | Closed Onion Beta | Изолированное тестирование и независимый аудит перед onion-доступом |
 | v1.0.0 | Public Launch | Только после прохождения критериев безопасности и эксплуатационной готовности |
 

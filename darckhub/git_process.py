@@ -1,97 +1,95 @@
-"""Ограниченный вывод subprocess без накопления произвольного пакета в RAM."""
-import os
-import signal
+"""Ограниченный вывод, deadline и изоляция дерева Git-процессов."""
 import subprocess
 import tempfile
 import threading
 import time
+
+from .git_limits import DEFAULT, IsolatedProcess
 
 
 class ProcessLimit(OSError):
     pass
 
 
-def terminate(proc):
-    if os.name == 'posix':
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-    else:
-        # Best effort on Windows: no Job Object / hard sandbox in this release.
-        try:
-            subprocess.run(['taskkill','/PID',str(proc.pid),'/T','/F'],
-                           stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=5)
-        except (OSError,subprocess.TimeoutExpired):
-            pass
-        if proc.poll() is None:
-            proc.kill()
+SLOTS = threading.BoundedSemaphore(4)
+MAX_CAPTURE = 16 * 1024 * 1024
+MAX_STDERR = 256 * 1024
 
 
-def bounded_process(args, body, env, *, timeout, limit):
-    """Return (file, code). File ownership passes to caller only on success.
+def bounded_process(args, body, env, *, timeout, limit, with_stderr=False, policy=DEFAULT):
+    """Output remains in an anonymous file; failures terminate the entire job.
 
-    A bounded reader writes at most limit bytes. On timeout or overflow the
-    process group is killed on POSIX. No preexec_fn in the threaded server.
+    with_stderr preserves bounded diagnostics for internal checks only.
+    All budgets apply before Git executes.
     """
-    output = tempfile.TemporaryFile()
-    error = []
-    done = threading.Event()
-    with tempfile.TemporaryFile() as input_file:
-        input_file.write(body or b'')
-        input_file.seek(0)
-        try:
-            proc = subprocess.Popen(args,stdin=input_file,stdout=subprocess.PIPE,
-                                    stderr=subprocess.DEVNULL,env=env,
-                                    start_new_session=os.name=='posix')
-        except BaseException:
-            output.close()
-            raise
-
-        def drain():
-            remaining = limit
+    if not SLOTS.acquire(timeout=min(timeout,5)):
+        raise ProcessLimit('Git worker limit')
+    output = None
+    errors = None
+    success = False
+    try:
+        output = tempfile.TemporaryFile()
+        errors = tempfile.TemporaryFile()
+        with tempfile.TemporaryFile() as input_file:
+            input_file.write(body or b'')
+            input_file.seek(0)
+            job = IsolatedProcess(args, policy, stdin=input_file, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, env=env)
+            proc = job.proc
+            failed = threading.Event()
+            readers = []
+            def drain(pipe, destination, budget):
+                try:
+                    while data := pipe.read(min(65536,budget+1)):
+                        if len(data)>budget:
+                            failed.set()
+                            return
+                        destination.write(data)
+                        budget -= len(data)
+                except (OSError,ValueError):
+                    failed.set()
             try:
-                while data := proc.stdout.read(min(65536,remaining+1)):
-                    if len(data)>remaining:
-                        error.append('limit')
-                        return
-                    output.write(data)
-                    remaining -= len(data)
-            except OSError:
-                error.append('io')
+                for pipe, dest, cap in ((proc.stdout,output,limit),(proc.stderr,errors,MAX_STDERR)):
+                    reader = threading.Thread(target=drain,args=(pipe,dest,cap),daemon=True)
+                    readers.append(reader)
+                    reader.start()
+                deadline = time.monotonic()+timeout
+                while any(reader.is_alive() for reader in readers) or proc.poll() is None:
+                    if failed.is_set() or time.monotonic()>=deadline:
+                        raise ProcessLimit('Git output or timeout limit')
+                    failed.wait(.005)
+                if failed.is_set():
+                    raise ProcessLimit('Git output limit')
+                code = proc.wait()
             finally:
-                done.set()
+                try:
+                    job.close()
+                finally:
+                    for reader in readers:
+                        reader.join(timeout=5)
+                    if any(reader.is_alive() for reader in readers):
+                        raise ProcessLimit('Git pipe did not close')
+                    for pipe in (proc.stdout,proc.stderr):
+                        pipe.close()
+        output.seek(0)
+        errors.seek(0)
+        stderr = errors.read()
+        success = True
+        return (output,code,stderr) if with_stderr else (output,code)
+    except subprocess.TimeoutExpired as exc:
+        raise ProcessLimit('Git timeout') from exc
+    finally:
+        if errors is not None:
+            errors.close()
+        if output is not None and not success:
+            output.close()
+        SLOTS.release()
 
-        reader = threading.Thread(target=drain, daemon=True)
-        reader.start()
-        deadline = time.monotonic()+timeout
-        try:
-            if not done.wait(timeout) or error:
-                raise ProcessLimit('Git output or timeout limit')
-            try:
-                code = proc.wait(timeout=max(0,deadline-time.monotonic()))
-            except subprocess.TimeoutExpired as exc:
-                raise ProcessLimit('Git timeout') from exc
-        except BaseException:
-            terminate(proc)
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-            # If descendants retain a pipe on Windows, the reader owns cleanup.
-            if done.wait(5):
-                proc.stdout.close()
-                output.close()
-            else:
-                def dispose():
-                    done.wait()
-                    proc.stdout.close()
-                    output.close()
-                threading.Thread(target=dispose,daemon=True).start()
-            raise
-        proc.stdout.close()
-    output.seek(0)
-    return output,code
+
+def capture(args, body, env, *, timeout=15, limit=MAX_CAPTURE):
+    stream,code,stderr=bounded_process(args,body,env,timeout=timeout,limit=limit,with_stderr=True)
+    with stream:
+        return subprocess.CompletedProcess(args,code,stream.read(),stderr)
 
 
 class FileBody:

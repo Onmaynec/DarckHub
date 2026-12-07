@@ -2,19 +2,36 @@
 import os
 import re
 import shutil
-import subprocess
 import tempfile
 from pathlib import Path
+from contextlib import contextmanager, nullcontext
+
+from .git_process import capture
+from .git_pack import MAX_OBJECT
 
 MAX_FILE = 128 * 1024
 MAX_FILES = 2000
 MAX_REPO_BYTES = 64 * 1024 * 1024
+MAX_REPO_OBJECTS = 20000
+MAX_REPO_ENTRIES = 24000
+MAX_REPO_EXPANDED = 128 * 1024 * 1024
+MAX_REFS = 200
+
+GIT_CONFIG = ["-c", "core.hooksPath=" + os.devnull, "-c", "gc.auto=0",
+              "-c", "maintenance.auto=false", "-c", "pack.threads=1",
+              "-c", "pack.windowMemory=16m", "-c", "core.deltaBaseCacheLimit=16m",
+              "-c", "core.logAllRefUpdates=false", "-c", "protocol.allow=never",
+              "-c", "protocol.file.allow=always"]
 PATH_PART = re.compile(r"[a-zA-Z0-9_.-]{1,80}\Z")
 OBJECT_ID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 REF_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./-]{0,119}\Z")
 
 
 class GitError(Exception):
+    pass
+
+
+class QuotaError(GitError):
     pass
 
 
@@ -53,9 +70,8 @@ class GitStore:
         env = git_env()
         env.update(extra_env or {})
         try:
-            result = subprocess.run(["git", f"--git-dir={folder}", "-c", "core.hooksPath=" + os.devnull,
-                                     *args], input=data, capture_output=True, timeout=15, env=env)
-        except (OSError, subprocess.TimeoutExpired) as exc:
+            result = capture(["git", f"--git-dir={folder}", *GIT_CONFIG, *args], data, env)
+        except OSError as exc:
             raise GitError("Git недоступен или превышено время операции") from exc
         if result.returncode or (strict_stderr and result.stderr):
             raise GitError("Операция Git не выполнена")
@@ -63,14 +79,17 @@ class GitStore:
 
     def init(self, storage_id, name, username):
         folder = self.folder(storage_id)
-        folder.mkdir(mode=0o700)
-        try:
-            self.run(folder, "init", "--bare", "--initial-branch=main", "--template=", "--object-format=sha1")
-            self.commit_file(storage_id, username, "README.md", f"# {name}\n\nНовый репозиторий DarckHub.\n",
-                             "Создание репозитория", initial=True)
-        except Exception:
-            shutil.rmtree(folder, ignore_errors=True)
-            raise
+        with tempfile.TemporaryDirectory(prefix='.dh-stage-', dir=self.root.parent) as temp:
+            stage = GitStore(temp)
+            work = stage.folder(storage_id)
+            work.mkdir(mode=0o700)
+            stage.run(work, "init", "--bare", "--initial-branch=main", "--template=", "--object-format=sha1")
+            stage.commit_file(storage_id, username, "README.md", f"# {name}\n\nНовый репозиторий DarckHub.\n",
+                              "Создание репозитория", initial=True)
+            self.verify_quota(work)
+            if folder.exists() or folder.is_symlink():
+                raise GitError("Каталог репозитория занят")
+            work.rename(folder)
 
     def refs(self, storage_id):
         raw = self.run(self.folder(storage_id), "for-each-ref", "--format=%(refname)", "refs/heads/", "refs/tags/")
@@ -122,12 +141,94 @@ class GitStore:
     def head(self, storage_id, ref="refs/heads/main"):
         return self.resolve(storage_id, ref)
 
+    def usage(self, folder):
+        """Логическая квота: regular files, без symlinks и shared object stores."""
+        if folder.is_symlink() or not folder.is_dir():
+            raise GitError("Некорректное хранилище")
+        total = count = 0
+        stack = [folder]
+        while stack:
+            for item in stack.pop().iterdir():
+                count += 1
+                if count > MAX_REPO_ENTRIES or item.is_symlink():
+                    raise QuotaError("Лимит файлов или недопустимое хранилище")
+                if item.is_dir():
+                    stack.append(item)
+                elif item.is_file():
+                    total += item.stat().st_size
+                else:
+                    raise GitError("Недопустимый файл хранилища")
+        for name in ('alternates', 'http-alternates'):
+            if (folder/'objects'/'info'/name).exists():
+                raise GitError("Общие объекты Git запрещены")
+        return total, count
+
     def size(self, storage_id):
-        return sum(f.stat().st_size for f in self.folder(storage_id).rglob('*') if f.is_file() and not f.is_symlink())
+        return self.usage(self.folder(storage_id))[0]
 
     def check_write(self, storage_id):
         if self.size(storage_id) >= MAX_REPO_BYTES:
-            raise GitError("Достигнут лимит объёма репозитория")
+            raise QuotaError("Достигнут лимит объёма репозитория")
+
+    def verify_quota(self, folder):
+        size, count = self.usage(folder)
+        if size > MAX_REPO_BYTES:
+            raise QuotaError("Достигнут лимит объёма репозитория")
+        raw = self.run(folder, 'cat-file', '--batch-all-objects', '--batch-check=%(objectname) %(objectsize)')
+        total = 0
+        rows = raw.splitlines()
+        if len(rows) > MAX_REPO_OBJECTS:
+            raise QuotaError("Превышено число объектов Git")
+        for row in rows:
+            oid, length = row.split()
+            length = int(length)
+            total += length
+            if length > MAX_OBJECT or total > MAX_REPO_EXPANDED:
+                raise QuotaError("Превышен объём распакованных объектов")
+        refs = self.run(folder, 'for-each-ref', '--format=%(refname)').splitlines()
+        if len(refs) > MAX_REFS:
+            raise QuotaError("Превышено число refs")
+        return size, count
+
+    @contextmanager
+    def stage(self, storage_id):
+        self.check_write(storage_id)
+        source = self.folder(storage_id)
+        with tempfile.TemporaryDirectory(prefix='.dh-stage-', dir=self.root.parent) as temp:
+            work = Path(temp)/source.name
+            shutil.copytree(source, work)
+            yield work
+
+    def reserve(self, folder, count=1, extra_bytes=0, extra_entries=0):
+        size, entries = self.usage(folder)
+        # Запас на refs, lock-файлы, новые каталоги и существующие reflogs.
+        if (size+extra_bytes+65536+4096*count > MAX_REPO_BYTES or
+                entries+extra_entries+8*count+16 > MAX_REPO_ENTRIES):
+            raise QuotaError("Недостаточно места для обновления refs")
+
+    def promote(self, work, folder, count=1):
+        self.verify_quota(work)
+        new = []
+        for obj in (work/'objects').rglob('*'):
+            if not obj.is_file():
+                continue
+            name = obj.relative_to(work/'objects').as_posix()
+            if not re.fullmatch(r'(?:[0-9a-f]{2}/[0-9a-f]{38}|pack/pack-[0-9a-f]{40}\.(?:pack|idx|rev|bitmap|mtimes))', name):
+                if name.startswith('info/'):
+                    continue
+                raise GitError("Неизвестный файл объекта Git")
+            dest = folder/'objects'/name
+            if not dest.exists():
+                new.append((obj,dest))
+        self.reserve(folder,count,sum(obj.stat().st_size for obj,_ in new),2*len(new))
+        # Сначала pack, затем index; lock и CAS refs выполняются отдельно.
+        for obj,dest in sorted(new,key=lambda pair: pair[1].suffix!='.pack'):
+            dest.parent.mkdir(exist_ok=True)
+            os.link(obj,dest)
+
+    def publish_refs(self, storage_id, updates):
+        data = 'start\n'+''.join(f'update {ref} {new} {old}\n' for ref,old,new in updates)+'prepare\ncommit\n'
+        self.run(self.folder(storage_id),'update-ref','--stdin',data=data.encode('ascii'))
 
     def create_ref(self, storage_id, kind, name, source, before_ref=None):
         self.check_write(storage_id)
@@ -139,6 +240,10 @@ class GitStore:
         oid = self.resolve(storage_id, source)
         if ref in self.refs(storage_id):
             raise GitError("Ветка или тег с таким именем уже существуют")
+        self.verify_quota(folder)
+        if len(self.refs(storage_id)) >= MAX_REFS:
+            raise QuotaError("Превышено число refs")
+        self.reserve(folder)
         if before_ref:
             before_ref(ref, '0' * len(oid), oid)
         self.run(folder, 'update-ref', ref, oid, '0' * len(oid))
@@ -251,20 +356,22 @@ class GitStore:
         if existing and (existing[0] not in ('100644','100755') or existing[1] != 'blob'):
             raise GitError("Редактор не изменяет специальные Git-объекты")
         mode = existing[0] if existing else '100644'
-        with tempfile.TemporaryDirectory(dir=self.root) as temp:
+        with (nullcontext(folder) if initial else self.stage(storage_id)) as work, tempfile.TemporaryDirectory(dir=self.root.parent) as temp:
             env = {"GIT_INDEX_FILE": str(Path(temp) / "index"),
                    "GIT_AUTHOR_NAME": username, "GIT_COMMITTER_NAME": username,
                    "GIT_AUTHOR_EMAIL": f"{username}@darckhub.invalid",
                    "GIT_COMMITTER_EMAIL": f"{username}@darckhub.invalid"}
             if parent:
-                self.run(folder, "read-tree", parent, extra_env=env)
-            oid = self.run(folder, "hash-object", "-w", "--stdin", data=content.encode(), extra_env=env).decode().strip()
-            self.run(folder, "update-index", "--add", "--cacheinfo", f"{mode},{oid},{path}", extra_env=env)
-            tree = self.run(folder, "write-tree", extra_env=env).decode().strip()
+                self.run(work, "read-tree", parent, extra_env=env)
+            oid = self.run(work, "hash-object", "-w", "--stdin", data=content.encode(), extra_env=env).decode().strip()
+            self.run(work, "update-index", "--add", "--cacheinfo", f"{mode},{oid},{path}", extra_env=env)
+            tree = self.run(work, "write-tree", extra_env=env).decode().strip()
             args = ["commit-tree", tree, "-m", message]
             if parent:
                 args.extend(["-p", parent])
-            commit = self.run(folder, *args, extra_env=env).decode().strip()
+            commit = self.run(work, *args, extra_env=env).decode().strip()
+            if not initial:
+                self.promote(work,folder)
             if before_ref:
                 before_ref(ref, parent or "0" * len(commit), commit)
             self.run(folder, "update-ref", ref, commit, parent or "0" * len(commit), extra_env=env)
@@ -274,19 +381,21 @@ class GitStore:
         """Независимая bare-копия публичного проекта, без hardlinks и общих объектов."""
         source=self.folder(source_id)
         target=self.folder(target_id)
-        if self.size(source_id)>MAX_REPO_BYTES or target.exists():
-            raise GitError('Не удалось создать форк: превышен размер или каталог занят')
-        try:
-            result=subprocess.run(['git','-c','core.hooksPath='+os.devnull,'clone','--bare',
-                                   '--no-local','--no-hardlinks','--template=','--',str(source),str(target)],
-                                  capture_output=True,timeout=30,env=git_env())
-            if result.returncode:
-                raise GitError('Git не смог создать форк')
-            # Не оставляем remote со служебным файловым путём исходного проекта.
-            self.run(target,'config','--remove-section','remote.origin')
-        except (OSError,subprocess.TimeoutExpired,GitError) as exc:
-            shutil.rmtree(target,ignore_errors=True)
-            raise GitError('Git не смог создать форк') from exc
+        self.verify_quota(source)
+        if target.exists() or target.is_symlink():
+            raise GitError('Каталог форка занят')
+        with tempfile.TemporaryDirectory(prefix='.dh-stage-',dir=self.root.parent) as temp:
+            work=Path(temp)/target.name
+            try:
+                result=capture(['git',*GIT_CONFIG,'clone','--bare','--no-local','--no-hardlinks',
+                                '--template=','--',str(source),str(work)],None,git_env(),timeout=30)
+                if result.returncode:
+                    raise GitError('Git не смог создать форк')
+                self.run(work,'config','--remove-section','remote.origin')
+                self.verify_quota(work)
+                work.rename(target)
+            except OSError as exc:
+                raise GitError('Git не смог создать форк') from exc
 
     def import_commit(self, target_folder, source_id, oid):
         if not OBJECT_ID.fullmatch(oid):
@@ -309,11 +418,12 @@ class GitStore:
             base=self.run(folder,'merge-base',target_oid,source_oid).decode().strip()
             return self.diff_objects(folder,base,source_oid)
         # Просмотр MR из форка не добавляет объекты в основной репозиторий.
-        with tempfile.TemporaryDirectory(dir=self.root) as temp:
+        with tempfile.TemporaryDirectory(prefix='.dh-stage-',dir=self.root.parent) as temp:
             folder=Path(temp)/'review.git'
             self.run(folder,'init','--bare','--template=','--object-format=sha1')
             self.import_commit(folder,target_id,target_oid)
             self.import_commit(folder,source_id,source_oid)
+            self.verify_quota(folder)
             base=self.run(folder,'merge-base',target_oid,source_oid).decode().strip()
             return self.diff_objects(folder,base,source_oid)
 
@@ -326,31 +436,33 @@ class GitStore:
         if self.resolve(target_id,target_ref)!=expected_target or self.resolve(source_id,source_ref)!=expected_source:
             raise GitError('Ветки изменились. Обновите снимок MR и проверьте diff повторно.')
         folder=self.folder(target_id)
-        if target_id!=source_id:
-            if self.size(source_id)+self.size(target_id)>MAX_REPO_BYTES:
-                raise GitError('Недостаточно места для импорта изменений форка')
-            self.import_commit(folder,source_id,expected_source)
-        try:
-            base=self.run(folder,'merge-base',expected_target,expected_source).decode().strip()
-        except GitError as exc:
-            raise GitError('Ветки не имеют общей истории') from exc
-        if base==expected_source:
-            raise GitError('Все изменения уже включены в целевую ветку')
-        if base==expected_target:
-            merged=expected_source
-        else:
+        with self.stage(target_id) as work:
+            if target_id!=source_id:
+                if self.size(source_id)+self.size(target_id)>MAX_REPO_BYTES:
+                    raise GitError('Недостаточно места для импорта изменений форка')
+                self.import_commit(work,source_id,expected_source)
             try:
-                tree=self.run(folder,'merge-tree','--write-tree',expected_target,expected_source).decode().splitlines()[0]
-            except (GitError,IndexError) as exc:
-                raise GitError('Конфликт слияния или недоступен merge-tree. Исправьте изменения в Git.') from exc
-            if not OBJECT_ID.fullmatch(tree):
-                raise GitError('Не удалось объединить деревья Git')
-            env={'GIT_AUTHOR_NAME':username,'GIT_COMMITTER_NAME':username,
-                 'GIT_AUTHOR_EMAIL':username+'@darckhub.invalid','GIT_COMMITTER_EMAIL':username+'@darckhub.invalid'}
-            merged=self.run(folder,'commit-tree',tree,'-p',expected_target,'-p',expected_source,
-                            '-m',f'Merge request #{number}',extra_env=env).decode().strip()
-        if not OBJECT_ID.fullmatch(merged):
-            raise GitError('Не удалось создать коммит слияния')
+                base=self.run(work,'merge-base',expected_target,expected_source).decode().strip()
+            except GitError as exc:
+                raise GitError('Ветки не имеют общей истории') from exc
+            if base==expected_source:
+                raise GitError('Все изменения уже включены в целевую ветку')
+            if base==expected_target:
+                merged=expected_source
+            else:
+                try:
+                    tree=self.run(work,'merge-tree','--write-tree',expected_target,expected_source).decode().splitlines()[0]
+                except (GitError,IndexError) as exc:
+                    raise GitError('Конфликт слияния или недоступен merge-tree. Исправьте изменения в Git.') from exc
+                if not OBJECT_ID.fullmatch(tree):
+                    raise GitError('Не удалось объединить деревья Git')
+                env={'GIT_AUTHOR_NAME':username,'GIT_COMMITTER_NAME':username,
+                     'GIT_AUTHOR_EMAIL':username+'@darckhub.invalid','GIT_COMMITTER_EMAIL':username+'@darckhub.invalid'}
+                merged=self.run(work,'commit-tree',tree,'-p',expected_target,'-p',expected_source,
+                                '-m',f'Merge request #{number}',extra_env=env).decode().strip()
+            if not OBJECT_ID.fullmatch(merged):
+                raise GitError('Не удалось создать коммит слияния')
+            self.promote(work,folder)
         if before_ref:
             before_ref(target_ref, expected_target, merged)
         self.run(folder,'update-ref',target_ref,merged,expected_target)
